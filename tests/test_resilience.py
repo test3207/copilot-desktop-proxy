@@ -237,6 +237,48 @@ class ResilienceTests(unittest.TestCase):
         self.assertIn('TimeoutError', log)
         self.assertNotIn('PRIVATE_', log)
         self.assertNotIn('PRIVATE_', raw.decode())
+        finished = next(r for r in map(json.loads, log.splitlines()) if r['event'] == 'request_finished')
+        self.assertIn('upstream_connect_ms', finished)
+        self.assertNotIn('upstream_send_ms', finished)
+        self.assertNotIn('upstream_header_wait_ms', finished)
+
+    def test_transport_phases_separate_connect_send_and_headers_across_retry(self):
+        clock = [100.0]
+        class TimedUpstream(FakeUpstream):
+            def connect(inner):
+                clock[0] += .01225
+            def request(inner, *args):
+                clock[0] += .0025
+                super().request(*args)
+            def getresponse(inner):
+                clock[0] += .020125
+                return super().getresponse()
+        class Refresher:
+            def get_config(inner, refresh=False):
+                return ('https://example.invalid', {}, CATALOG)
+            def after_401(inner, _old):
+                clock[0] += .1
+                return 'test-renewed'
+            def snapshot(inner):
+                return {}
+        first = TimedUpstream(FakeResponse(b'{}', status=401))
+        second = TimedUpstream(FakeResponse(b'{"type":"message","content":[]}'))
+        with patch.object(self.server, 'token_refresher', Refresher(), create=True), \
+             patch('server.perf_counter', side_effect=lambda: clock[0], create=True), \
+             patch('server.upstream_connection', side_effect=[first, second]):
+            status, _ = self.post(b'{"model":"claude-opus-5","messages":[{"role":"user","content":"test"}]}',
+                                  '/v1/chat/completions')
+            self.wait_for(lambda: self.server.snapshot()['active_connections'] == 0)
+        self.assertEqual(status, 200)
+        self.assertEqual(first.captured[2], second.captured[2])
+        records = list(map(json.loads, (self.root/'proxy.log').read_text().splitlines()))
+        for row in (next(r for r in records if r['event'] == kind) for kind in ('upstream_response', 'request_finished')):
+            self.assertEqual(row['upstream_attempts'], 2)
+            self.assertEqual(row['upstream_body_bytes'], len(first.captured[2]))
+            self.assertEqual(row['upstream_connect_ms'], 24.5)
+            self.assertEqual(row['upstream_send_ms'], 5)
+            self.assertEqual(row['upstream_header_wait_ms'], 40.25)
+            self.assertAlmostEqual(row['upstream_headers_ms'], 169.75, delta=0.5)
 
     def test_403_logs_safe_reason_and_credential_timing_without_replay(self):
         upstream = FakeUpstream(FakeResponse(b'{"error":{"code":"Forbidden","message":"PRIVATE_RESPONSE"}}', status=403))
@@ -609,8 +651,8 @@ class ResilienceTests(unittest.TestCase):
         self.assertTrue(all(r['upstream_status'] == 413 and r['upstream_error_code'] == 'prompt_dlp_content_too_large'
                             for r in errors))
         finished = [r for r in records if r['event'] == 'request_finished']
-        self.assertEqual([(r['status'], r['upstream_status']) for r in finished],
-                         [(400 if c[-1] else 413, 413) for c in cases])
+        self.assertEqual({r['request_id']: (r['status'], r['upstream_status']) for r in finished},
+                         {r['request_id']: (400 if r['prompt_too_large_compat_applied'] else 413, 413) for r in errors})
 
     def test_prompt_too_large_option_defaults_on_and_requires_boolean(self):
         path = self.root/'proxy-options.json'
@@ -674,6 +716,116 @@ class ResilienceTests(unittest.TestCase):
         raw = (b'data: ' + b' '*600000 + b'\n')*2 + b'\n'
         with self.assertRaisesRegex(RuntimeError, 'size limit'):
             list(iter_sse(io.BytesIO(raw)))
+
+    def test_openai_flushes_sparse_deltas_before_next_read_and_batches_bursts(self):
+        def frame(event):
+            return b'data: ' + json.dumps(event).encode() + b'\n\n'
+
+        def text(value):
+            return frame({'type': 'content_block_delta', 'delta': {'type': 'text_delta', 'text': value}})
+
+        received = threading.Event()
+        blocks = iter([frame({'type': 'ping'}) + text('first') + text('second'),
+                       text('burst') * 40 + frame({'type': 'message_stop'}) + b'data: invalid\n\n'])
+
+        class GatedResponse(FakeResponse):
+            reads = 0
+
+            def read1(inner, size):
+                inner.reads += 1
+                if inner.reads == 2 and not received.wait(4):
+                    raise AssertionError('Proxy waited for another upstream read before flushing.')
+                return next(blocks)
+
+        upstream = FakeUpstream(GatedResponse(b'', 'text/event-stream'))
+        with patch('server.load_config', return_value=('https://example.invalid', {}, CATALOG)), \
+             patch('server.upstream_connection', return_value=upstream):
+            conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=6)
+            try:
+                conn.request('POST', '/v1/chat/completions',
+                             b'{"model":"claude-opus-5","messages":[{"role":"user","content":"fixture"}],"stream":true}',
+                             {'Content-Type': 'application/json'})
+                with conn.getresponse() as response:
+                    self.assertEqual(response.status, 200)
+                    for expected in ('first', 'second'):
+                        self.assertEqual(json.loads(response.readline()[6:])['choices'][0]['delta']['content'], expected)
+                        self.assertEqual(response.readline(), b'\n')
+                    received.set()
+                    frames = response.read().split(b'\n\n')
+            finally:
+                received.set()
+                conn.close()
+        self.assertEqual(frames[-2:], [b'data: [DONE]', b''])
+        self.assertEqual([json.loads(f[6:])['choices'][0]['delta']['content'] for f in frames[:-2]], ['burst'] * 40)
+        self.wait_for(lambda: self.server.snapshot()['active_connections'] == 0)
+        records = [json.loads(line) for line in (self.root/'proxy.log').read_text().splitlines()]
+        row = next(r for r in records if r['event'] == 'request_finished')
+        self.assertLessEqual(row['upstream_headers_ms'], row['upstream_first_event_ms'])
+        self.assertLessEqual(row['upstream_first_event_ms'], row['upstream_first_text_ms'])
+        self.assertLessEqual(row['upstream_first_text_ms'], row['client_first_text_ms'])
+        self.assertEqual(row['stream_event_count'], 44)
+        self.assertLess(row['stream_write_count'], 10)
+        self.assertNotIn('upstream_first_tool_ms', row)
+
+    def test_openai_flushes_valid_pending_delta_before_malformed_event(self):
+        event = b'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"kept"}}\n\n'
+        upstream = FakeUpstream(FakeResponse(event * 2 + b'data: malformed\n\n', 'text/event-stream'))
+        with patch('server.load_config', return_value=('https://example.invalid', {}, CATALOG)), \
+             patch('server.upstream_connection', return_value=upstream):
+            status, body = self.post(b'{"model":"claude-opus-5","messages":[{"role":"user","content":"fixture"}],"stream":true}',
+                                     '/v1/chat/completions')
+        self.assertEqual(status, 200)
+        frames = [json.loads(line[6:]) for line in body.splitlines() if line.startswith(b'data: ')]
+        self.assertEqual([f['choices'][0]['delta']['content'] for f in frames[:-1]], ['kept', 'kept'])
+        self.assertIn('error', frames[-1])
+        self.assertNotIn(b'[DONE]', body)
+
+    def test_openai_streamed_continuation_and_next_tool_result_on_the_wire(self):
+        events = [
+            {'type': 'content_block_start', 'index': 0, 'content_block': {'type': 'thinking', 'thinking': ''}},
+            {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'signature_delta', 'signature': 'PRIVATE-'}},
+            {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'signature_delta', 'signature': 'signature'}},
+            {'type': 'content_block_stop', 'index': 0},
+            {'type': 'content_block_start', 'index': 1, 'content_block': {'type': 'redacted_thinking', 'data': 'PRIVATE-data'}},
+            {'type': 'content_block_stop', 'index': 1},
+            {'type': 'content_block_start', 'index': 2, 'content_block': {'type': 'tool_use', 'id': 'c', 'name': 'lookup', 'input': {}}},
+            {'type': 'content_block_delta', 'index': 2, 'delta': {'type': 'input_json_delta', 'partial_json': '{}'}},
+            {'type': 'content_block_stop', 'index': 2},
+            {'type': 'message_delta', 'delta': {'stop_reason': 'tool_use'}}, {'type': 'message_stop'}]
+        wire = b''.join(b'data: ' + json.dumps(e).encode() + b'\n\n' for e in events)
+        first = FakeUpstream(FakeResponse(wire, 'text/event-stream'))
+        second = FakeUpstream(FakeResponse(b'{"type":"message","content":[]}'))
+        user = {'role': 'user', 'content': 'begin'}
+        with patch('server.load_config', return_value=('https://example.invalid', {}, CATALOG)), \
+             patch('server.upstream_connection', side_effect=[first, second]):
+            status, body = self.post(json.dumps({'messages': [user], 'stream': True}).encode(), '/v1/chat/completions')
+            self.assertEqual(status, 200)
+            self.assertTrue(body.endswith(b'data: [DONE]\n\n'))
+            deltas = [json.loads(line[6:])['choices'][0]['delta'] for line in body.splitlines()
+                      if line.startswith(b'data: {')]
+            blocks = [b for d in deltas for b in d.get('thinking_blocks', [])]
+            self.assertEqual(blocks, [{'type': 'thinking', 'thinking': '', 'signature': 'PRIVATE-signature'},
+                                      {'type': 'redacted_thinking', 'data': 'PRIVATE-data'}])
+            self.assertFalse(any(d.get('reasoning_content') or d.get('content') for d in deltas))
+            tool, args = [d['tool_calls'][0] for d in deltas if 'tool_calls' in d]
+            self.assertEqual((tool['index'], args['index']), (0, 0))
+            tool['function']['arguments'] = args['function']['arguments']
+            history = [user, {'role': 'assistant', 'thinking_blocks': blocks, 'content': ''},
+                       {'role': 'assistant', 'tool_calls': [tool]}, {'role': 'tool', 'tool_call_id': 'c', 'content': 'ok'}]
+            status, _ = self.post(json.dumps({'messages': history}).encode(), '/v1/chat/completions')
+            self.assertEqual(status, 200)
+        messages = json.loads(second.captured[2])['messages']
+        self.assertEqual(messages[1]['content'], [*blocks, events[6]['content_block']])
+        self.assertEqual(messages[2]['content'][0]['tool_use_id'], 'c')
+        self.wait_for(lambda: self.server.snapshot()['active_connections'] == 0)
+        log = (self.root/'proxy.log').read_text()
+        self.assertNotIn('PRIVATE', log)
+        records = [json.loads(line) for line in log.splitlines()]
+        sent = next(r for r in records if r['event'] == 'request_finished' and r['streaming'])
+        self.assertEqual((sent['stream_signed_blocks_out'], sent['stream_redacted_blocks_out']), (1, 1))
+        self.assertNotIn('upstream_first_reasoning_ms', sent)
+        self.assertTrue(any(r['event'] == 'upstream_response' and r['content_thinking_count'] == 1
+                            and r['content_redacted_thinking_count'] == 1 for r in records))
 
     def test_rotating_logs_and_offline_export_exclude_private_files(self):
         log = EventLog(self.root / 'supervisor.log', max_bytes=250, backups=2)

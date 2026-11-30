@@ -83,12 +83,25 @@ ZIP 用户：在 GitHub 选择 **Code → Download ZIP**，完整解压后双击
 | Claude Code / Anthropic Messages base URL | `http://127.0.0.1:8787` |
 | Claude App gateway base URL | `http://127.0.0.1:8787/desktop` |
 | OpenAI Chat Completions base URL | `http://127.0.0.1:8787/v1` |
+| LiteLLM 模型能力 / 推理档位（只读） | `http://127.0.0.1:8787/v1/model/info`、`http://127.0.0.1:8787/model_group/info` |
 | 用量报告 | `http://127.0.0.1:8787/usage-viewer` |
 | 本地就绪状态 | `http://127.0.0.1:8787/health` |
 
 客户端若要求 API key，可使用非敏感占位字符串 `local-copilot-placeholder`。
 真实 token 只存在于代理进程内存中；代理只监听 `127.0.0.1`，不应暴露到局域网或公网。
 OpenAI 接口支持 Chat Completions，不宣称实现所有 OpenAI API（例如 Responses API）。
+
+在 VS Code 的 LiteLLM 扩展中，将服务器地址设为 `http://127.0.0.1:8787/v1` 后同步模型即可，无需全局能力覆盖。推理档位取自当前模型目录，别名跟随它实际指向的模型；不选择档位时仍使用代理原有的默认策略。带 `[1m]` 的条目发布 1,000,000 token 的客户端总窗口，`copilot-auto`（无后缀）发布 200,000。两者都为扩展默认的输出预算预留 16,000，输入预算分别为 984,000 和 184,000。这是客户端预算，不是上游容量保证，也不改变请求默认输出长度。
+
+代理为 Opus 5.5 及当前指向它的别名声明提示缓存能力。开启 LiteLLM 的 `chat.promptCaching` 后，扩展标记可复用的前缀；OpenAI 兼容接口将内容块、工具定义和工具结果上的短时 `cache_control` 原位转为 Anthropic 标记。未标记的请求不会被主动加缓存，代理不会把提示或回复保存到本地缓存。验证时请在 5 分钟内发送相同的足够长前缀，查看 `/usage` 中的 `cache_creation_input_tokens`（写入）和 `cache_read_input_tokens`（命中）；缓存不减少客户端发送的请求体大小。
+
+OpenAI 流式转发只合写一次上游读取中已到达的事件（每次最多 16 帧），不会为了凑批而等待下一次读取；首个文字、推理和工具增量各自立即写出。`proxy.log` 的 `request_finished` 记录相对请求开始的毫秒数：`upstream_headers_ms` 是收到响应头，`upstream_first_event_ms` 是首次读到完整 SSE 事件；`upstream_first_text_ms` 与 `client_first_text_ms` 分别表示读到首个文字增量、写入本机 socket 完成。推理与工具对应 `reasoning`、`tool` 同名字段；未出现的类型不记时间。`stream_write_ms` 是累计 socket 写入时间，不含上游等待，也不代表 VS Code 的渲染时间。日志只记时间和计数，不记内容。
+
+上游 POST 的 `upstream_connect_ms`、`upstream_send_ms`、`upstream_header_wait_ms` 分别是建连（含 DNS、TCP、可选代理隧道和 TLS）、发送请求、等待响应头的耗时，使用高精度单调时钟，单位毫秒。未进入的阶段不记录；已进入的阶段即使失败也计时。`upstream_attempts` 大于 1 时，三段耗时分别跨尝试累加，不含两次尝试之间的续期等待；`upstream_headers_ms` 则从本地请求开始计至最近一次收到响应头。`body_bytes` 与 `upstream_body_bytes` 分别是客户端请求体和单次转发请求体的字节数，不含 HTTP 头。OpenAI 转换后只序列化一次，使用紧凑 UTF-8；原生 Messages 的字节透传和既有兼容处理不变。
+
+工具多轮续接使用 LiteLLM 的 `thinking_blocks`：代理不解密或落盘保存上游签名和 `redacted_thinking` 数据，也不把它们转成可见文字。流式摘要保持原有 `reasoning_content`；签名在该块结束时单独发出，不重复摘要。下一轮由客户端在对应的 assistant 历史中带回完整块，代理按顺序放在该消息的文字和工具调用之前；未回传的状态不会补造。原生 Messages 不经过此转换。
+
+验证时可比较成功流 `request_finished` 的 `stream_signed_blocks_out`、`stream_redacted_blocks_out`，以及后续请求 `upstream_response` 的 `content_thinking_count`、`content_redacted_thinking_count`。这些是计数，不是块内容；后两项统计整个请求历史，不与上一轮逐一对应。LiteLLM 1.0.0 支持两种块，但 VS Code 1.148 的 BYOK `encrypted_content` 编码保留 `signature`，不保留 LiteLLM 的 `{type: "redacted_thinking", data}` 形状。代理已发送不等于客户端一定会回传。
 
 默认启动时会启用后台 watchdog 和当前用户的 Windows 恢复任务；关闭 Claude 不会停止代理，
 需要停用请运行 `Stop Proxy.cmd`。见 [自动恢复](docs/RECOVERY.md)。
@@ -99,6 +112,7 @@ OpenAI 接口支持 Chat Completions，不宣称实现所有 OpenAI API（例如
 - **403 / 模型不存在**：账号或组织策略没有该模型权限；`Check Authorization.cmd` 可区分本地与上游问题。
 - **400 Long-lived prompt caching**：见 [兼容性说明](docs/COMPATIBILITY.md)。
 - **“ToolSearch is no longer available”，MCP 工具全部完整声明**：1.1.21 起代理已兼容（新开会话生效），原因与验证方法见 [MCP tool search](docs/TOOL-SEARCH.md)。
+- **VS Code 提示 “The model only supports 128 tools”**：VS Code 1.148 的 Copilot BYOK 桥在发送请求前最多保留 128 个工具。使用 **Configure Tools** 减少本次任务不需要的工具；调高 LiteLLM 的 `chat.maxToolsPerRequest` 无法恢复此前已被宿主裁掉的工具。
 - **长会话报 “Request too large (max 32MB)”，不自动压缩**：上游的提示词扫描上限（约 2 MB 文本）返回 413；1.1.21 起代理把它改为 Claude Code 会自动压缩的 400 “prompt is too long”，见 [兼容性说明](docs/COMPATIBILITY.md)。
 - **App 仍走 Claude.ai**：完整退出重开，选择第三方网关模式；CLI 环境变量不能替代 App 配置。
 - **端口被另一目录占用**：先从旧目录运行 `Stop Proxy.cmd`，再在本目录运行 `Install.cmd`。

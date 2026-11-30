@@ -4,8 +4,31 @@ import time
 import uuid
 
 
+MAX_SSE_EVENT_BYTES = 1024 * 1024
+
+
 class InvalidRequest(ValueError):
     pass
+
+
+def copy_cache_control(source, target):
+    if 'cache_control' not in source:
+        return
+    marker = source['cache_control']
+    if marker not in ({'type': 'ephemeral'}, {'type': 'ephemeral', 'ttl': '5m'}):
+        raise InvalidRequest('cache_control must be ephemeral with the default or 5m TTL.')
+    target['cache_control'] = marker
+
+
+def continuation_block(block):
+    if isinstance(block, dict):
+        if (block.get('type') == 'thinking' and isinstance(block.get('thinking'), str)
+                and isinstance(block.get('signature'), str) and block['signature']):
+            return block
+        if (block.get('type') == 'redacted_thinking' and
+                isinstance(block.get('data'), str) and block['data']):
+            return block
+    raise ValueError('thinking_blocks requires signed thinking or redacted_thinking blocks.')
 
 
 def content_blocks(content):
@@ -36,6 +59,7 @@ def content_blocks(content):
             blocks.append({'type': 'image', 'source': source})
         else:
             raise InvalidRequest('Unsupported message content type.')
+        copy_cache_control(part, blocks[-1])
     return blocks
 
 
@@ -62,6 +86,9 @@ def to_anthropic(request, catalog, default_effort='xhigh'):
         if not isinstance(message, dict):
             raise InvalidRequest('Each message must be an object.')
         role = message.get('role')
+        history = message.get('thinking_blocks')
+        if history is not None and (role != 'assistant' or not isinstance(history, list)):
+            raise InvalidRequest('thinking_blocks must be an array on an assistant message.')
         if role in ('system', 'developer'):
             blocks = content_blocks(message.get('content'))
             if any(b['type'] != 'text' for b in blocks):
@@ -73,9 +100,15 @@ def to_anthropic(request, catalog, default_effort='xhigh'):
                 raise InvalidRequest('Tool results require tool_call_id.')
             blocks = [{'type': 'tool_result', 'tool_use_id': message['tool_call_id'],
                        'content': content_blocks(message.get('content'))}]
+            copy_cache_control(message, blocks[0])
             role = 'user'
         elif role in ('user', 'assistant'):
             blocks = content_blocks(message.get('content'))
+            if history:
+                try:
+                    blocks = [continuation_block(block) for block in history] + blocks
+                except ValueError as exc:
+                    raise InvalidRequest(str(exc)) from None
             calls = message.get('tool_calls') or []
             if not isinstance(calls, list) or (calls and role != 'assistant'):
                 raise InvalidRequest('tool_calls are only valid in assistant messages.')
@@ -119,6 +152,7 @@ def to_anthropic(request, catalog, default_effort='xhigh'):
                               'input_schema': function.get('parameters', {'type': 'object', 'properties': {}})})
             except (KeyError, TypeError, ValueError):
                 raise InvalidRequest('Only function tools are supported.') from None
+            copy_cache_control(tool, tools[-1])
         if tools:
             result['tools'] = tools
     choice = request.get('tool_choice')
@@ -195,18 +229,24 @@ def usage(data):
 
 
 def completion(response, model):
-    text, reasoning, calls = [], [], []
+    text, reasoning, calls, continuation = [], [], [], []
     for block in response.get('content', []):
         if block['type'] == 'text':
             text.append(block.get('text', ''))
         elif block['type'] == 'thinking':
             reasoning.append(block.get('thinking', ''))
+            if block.get('signature'):
+                continuation.append(continuation_block(block))
+        elif block['type'] == 'redacted_thinking':
+            continuation.append(continuation_block(block))
         elif block['type'] == 'tool_use':
             calls.append({'id': block['id'], 'type': 'function', 'function': {
                 'name': block['name'], 'arguments': json.dumps(block.get('input', {}), ensure_ascii=False)}})
     message = {'role': 'assistant', 'content': ''.join(text) or (None if calls else '')}
     if reasoning:
         message['reasoning_content'] = ''.join(reasoning)
+    if continuation:
+        message['thinking_blocks'] = continuation
     if calls:
         message['tool_calls'] = calls
     return {'id': 'chatcmpl-' + response.get('id', uuid.uuid4().hex), 'object': 'chat.completion',
@@ -215,29 +255,46 @@ def completion(response, model):
             'usage': usage(response.get('usage', {}))}
 
 
-def iter_sse(response):
+def iter_sse_batches(response):
+    """Each iterator consumes only bytes already returned by one upstream read."""
+    line = bytearray()
     data = []
     event_bytes = 0
-    while True:
-        line = response.readline(1024 * 1024 + 1)
-        if len(line) > 1024 * 1024:
-            raise RuntimeError('Upstream SSE event exceeded the size limit.')
-        if not line:
-            if data:
-                yield json.loads('\n'.join(data))
-            return
-        line_bytes = len(line)
-        line = line.decode('utf-8').rstrip('\r\n')
-        if not line:
-            if data:
-                yield json.loads('\n'.join(data))
-                data = []
-                event_bytes = 0
-        elif line.startswith('data:'):
-            event_bytes += line_bytes
-            if event_bytes > 1024 * 1024:
+    skip_lf = False
+
+    def parse(block):
+        nonlocal event_bytes, skip_lf
+        if skip_lf and block.startswith(b'\n'):
+            block = block[1:]
+        skip_lf = block.endswith(b'\r')
+        parts = block.replace(b'\r\n', b'\n').replace(b'\r', b'\n').split(b'\n')
+        for index, part in enumerate(parts):
+            line.extend(part)
+            if len(line) > MAX_SSE_EVENT_BYTES:
                 raise RuntimeError('Upstream SSE event exceeded the size limit.')
-            data.append(line[5:].lstrip(' '))
+            if index == len(parts) - 1:
+                break
+            if line.startswith(b'data:'):
+                event_bytes += len(line) + 1
+                if event_bytes > MAX_SSE_EVENT_BYTES:
+                    raise RuntimeError('Upstream SSE event exceeded the size limit.')
+                data.append(line[5:].lstrip(b' '))
+            elif not line and data:
+                event = json.loads(b'\n'.join(data).decode('utf-8'))
+                data.clear()
+                event_bytes = 0
+                yield event
+            line.clear()
+
+    while block := response.read1(16 * 1024):
+        yield parse(block)
+    if line or data:
+        yield parse(b'\n\n')
+
+
+def iter_sse(response):
+    for batch in iter_sse_batches(response):
+        yield from batch
 
 
 class StreamAdapter:
@@ -245,6 +302,18 @@ class StreamAdapter:
         self.model, self.include_usage = model, include_usage
         self.id, self.created = 'chatcmpl-' + uuid.uuid4().hex, int(time.time())
         self.tools, self.token_usage, self.finished = {}, {}, False
+        self.signatures = {}
+        self.signature_bytes = 0
+
+    def _append_signature(self, index, fragment):
+        if type(index) is not int or index < 0 or not isinstance(fragment, str):
+            raise ValueError('Invalid upstream signature delta.')
+        if fragment:
+            data = fragment.encode('utf-8')
+            self.signature_bytes += len(data)
+            if self.signature_bytes > MAX_SSE_EVENT_BYTES:
+                raise ValueError('Upstream continuation exceeded the size limit.')
+            self.signatures.setdefault(index, bytearray()).extend(data)
 
     def chunk(self, delta, reason=None, choices=True):
         return {'id': self.id, 'object': 'chat.completion.chunk', 'created': self.created,
@@ -260,6 +329,13 @@ class StreamAdapter:
             return [self.chunk({'role': 'assistant', 'content': ''})]
         if kind == 'content_block_start':
             block = event['content_block']
+            if block['type'] == 'redacted_thinking':
+                return [self.chunk({'thinking_blocks': [continuation_block(block)]})]
+            if block['type'] == 'thinking':
+                if block.get('signature'):
+                    self._append_signature(event['index'], block['signature'])
+                if block.get('thinking'):
+                    return [self.chunk({'reasoning_content': block['thinking']})]
             if block['type'] == 'tool_use':
                 index = len(self.tools)
                 self.tools[event['index']] = index
@@ -273,15 +349,26 @@ class StreamAdapter:
                 return [self.chunk({'content': delta['text']})]
             if delta['type'] == 'thinking_delta':
                 return [self.chunk({'reasoning_content': delta['thinking']})]
+            if delta['type'] == 'signature_delta':
+                self._append_signature(event['index'], delta['signature'])
             if delta['type'] == 'input_json_delta':
                 return [self.chunk({'tool_calls': [{'index': self.tools[event['index']],
                     'function': {'arguments': delta['partial_json']}}]})]
+        if kind == 'content_block_stop':
+            signature = self.signatures.pop(event['index'], None)
+            if signature:
+                self.signature_bytes -= len(signature)
+                # LiteLLM folds preceding summary deltas into this closing metadata-only part.
+                return [self.chunk({'thinking_blocks': [{'type': 'thinking', 'thinking': '',
+                                                         'signature': signature.decode('utf-8')}]})]
         if kind == 'message_delta':
             self.token_usage.update(event.get('usage', {}))
             reason = event.get('delta', {}).get('stop_reason')
             if reason:
                 return [self.chunk({}, finish_reason(reason))]
         if kind == 'message_stop':
+            if self.signatures:
+                raise ValueError('Upstream stream ended inside a signed thinking block.')
             self.finished = True
             if self.include_usage:
                 chunk = self.chunk({}, choices=False)

@@ -10,14 +10,16 @@ import sys
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 from datetime import datetime, timezone
+from time import perf_counter
 from urllib.parse import urlsplit, parse_qs
 
-from adapter import InvalidRequest, StreamAdapter, completion, iter_sse, to_anthropic
+from adapter import InvalidRequest, StreamAdapter, completion, iter_sse_batches, to_anthropic
 from app_config import load_config, set_upstream_proxy, upstream_connection
 from usage_store import UsageStore, UsageObserver
-from model_selection import ALIASES, resolve_model, replace_model, default_auto_model, default_client_model_id, use_1m_context
+from model_selection import resolve_model, replace_model, default_auto_model, public_model_rows, litellm_catalog
 from diagnostics import (EventLog, exception_fields, load_options, public_options, resources, PACKAGE_VERSION,
                          request_metadata, upstream_error_metadata)
 from parent_lifetime import watch_parent
@@ -98,6 +100,10 @@ class ProxyHTTPServer(ThreadingHTTPServer):
 
 def error_body(message, code='invalid_request', kind='invalid_request_error'):
     return {'error': {'message': message, 'type': kind, 'param': None, 'code': code}}
+
+
+def sse_frame(payload):
+    return ('data: ' + json.dumps(payload, ensure_ascii=False) + '\n\n').encode('utf-8')
 
 
 def token_expired(headers):
@@ -286,7 +292,7 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 self.send_json(503, error_body('Local usage statistics are unavailable.', 'usage_unavailable'))
             return
-        if path not in ('/health', '/v1/models', '/desktop/v1/models'):
+        if path not in ('/health', '/v1/models', '/desktop/v1/models', '/v1/model/info', '/model_group/info'):
             self.send_json(404, error_body('Use /v1/models or /v1/chat/completions.', 'not_found'))
             return
         config = self.get_config()
@@ -296,6 +302,15 @@ class Handler(BaseHTTPRequestHandler):
         if path == '/desktop/v1/models':
             self.send_json(200, desktop_catalog(models))
             return
+        if path in ('/v1/model/info', '/model_group/info'):
+            try:
+                result = litellm_catalog(models, groups=path == '/model_group/info')
+            except ValueError:
+                self.send_json(503, error_body('Model catalog contains invalid reasoning metadata.',
+                                               'invalid_model_catalog', 'api_error'))
+                return
+            self.send_json(200, result)
+            return
         if path == '/health':
             expired = token_expired(headers)
             self.send_json(503 if expired else 200, {'status': 'authorization_expired' if expired else 'ready',
@@ -304,25 +319,7 @@ class Handler(BaseHTTPRequestHandler):
                 'default_reasoning_effort': self.server.default_effort, 'scope': 'loopback',
                 'upstream_access_verified': False, **credential_timing(headers)})
         else:
-            aliases = []
-            for alias in ALIASES:
-                try:
-                    resolved = resolve_model(alias, models)
-                    large = use_1m_context(resolved)
-                    row = {'id': alias + ('[1m]' if large else ''), 'object': 'model', 'type': 'model',
-                           'display_name': alias.replace('copilot-', 'Copilot ').title() +
-                                           (' (1M CLI window)' if large else ' (standard CLI window)'),
-                           'resolved_model': resolved, 'created': 0, 'owned_by': 'microsoft-copilot'}
-                    aliases.append(row)
-                    if alias == 'copilot-auto' and large:
-                        aliases.append({**row, 'id': alias, 'display_name': 'Copilot Auto (200K CLI window)'})
-                except ValueError:
-                    pass
-            self.send_json(200, {'object': 'list', 'has_more': False, 'data': [
-                {'id': default_client_model_id(m['model_id']), 'object': 'model', 'type': 'model',
-                 'display_name': m['model_id'].replace('claude-', 'Claude ').replace('opus-', 'Opus ').replace('sonnet-', 'Sonnet ').replace('haiku-', 'Haiku '),
-                 'description': 'Copilot desktop · fixed version' + (' · 1M CLI window' if use_1m_context(m['model_id']) else ''), 'upstream_model': m['model_id'],
-                 'created': 0, 'owned_by': 'microsoft-copilot'} for m in models] + aliases})
+            self.send_json(200, {'object': 'list', 'has_more': False, 'data': public_model_rows(models)})
 
     def do_POST(self):
         # All forwarding, compatibility, accounting and isolation below stays
@@ -336,7 +333,8 @@ class Handler(BaseHTTPRequestHandler):
         self.usage_model, self.usage_streaming = 'unknown', False
         self.usage_outcome = None
         self.authorization_timing = {}
-        started = time.monotonic()
+        self.request_metrics = {}
+        self.request_started = perf_counter()
         timestamp = datetime.now(timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
         try:
             self.handle_model_request()
@@ -352,7 +350,7 @@ class Handler(BaseHTTPRequestHandler):
                     store.record({'id': self.request_id, 'timestamp': timestamp, 'model': self.usage_model,
                                   'protocol': 'anthropic' if path == '/v1/messages' else 'openai',
                                   'streaming': int(self.usage_streaming), 'status': status, 'outcome': outcome,
-                                  'duration_ms': round((time.monotonic() - started) * 1000),
+                                  'duration_ms': round(self.elapsed_ms()),
                                   'usage_known': int(self.usage_observer.known), **self.usage_observer.tokens})
                 except Exception as exc:
                     self.server.usage_write_failed = True
@@ -361,10 +359,23 @@ class Handler(BaseHTTPRequestHandler):
             self.diagnostic('request_finished', protocol='anthropic' if path.startswith('/v1/messages') else 'openai',
                             model=self.usage_model, streaming=self.usage_streaming, status=self.response_status,
                             upstream_status=self.upstream_status, body_bytes=self.body_bytes,
-                            duration_ms=round((time.monotonic()-started)*1000),
+                            duration_ms=self.elapsed_ms(),
                             outcome=self.usage_outcome or ('success' if self.response_status == 200 and
                                 self.usage_observer.complete and not self.usage_observer.failed else 'error'),
-                            reason=self.failure_code or 'none', **self.authorization_timing)
+                            reason=self.failure_code or 'none', **self.authorization_timing, **self.request_metrics)
+
+    def elapsed_ms(self):
+        return round((perf_counter() - self.request_started) * 1000, 3)
+
+    @contextmanager
+    def upstream_phase(self, stage):
+        self.request_stage = stage
+        start = perf_counter()
+        try:
+            yield
+        finally:
+            key = stage + '_ms'
+            self.request_metrics[key] = round(self.request_metrics.get(key, 0) + (perf_counter() - start) * 1000, 3)
 
     def handle_model_request(self):
         connection = None
@@ -421,7 +432,7 @@ class Handler(BaseHTTPRequestHandler):
             if isinstance(request, dict) and isinstance(request.get('model'), str):
                 try:
                     resolved_model = resolve_model(request['model'], models)
-                    if resolved_model != request['model']:
+                    if native and resolved_model != request['model']:
                         raw = replace_model(raw, resolved_model)
                 except ValueError as exc:
                     raise InvalidRequest(str(exc)) from None
@@ -456,7 +467,8 @@ class Handler(BaseHTTPRequestHandler):
                 cache_ttl_adapted = False
                 tool_search_adapted = False
                 payload = to_anthropic(request, models, self.server.default_effort)
-                wire_body = json.dumps(payload).encode('utf-8')
+                # Escape isolated UTF-16 surrogates but send ordinary Unicode directly.
+                wire_body = json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode('utf-8', 'backslashreplace')
             self.usage_model = payload['model']
             self.usage_streaming = payload.get('stream', False)
             include_usage = bool((request.get('stream_options') or {}).get('include_usage')) if not native else False
@@ -474,16 +486,21 @@ class Handler(BaseHTTPRequestHandler):
             upstream_path = endpoint.path + (route.path if native else '/v1/messages')
             if native and route.query:
                 upstream_path += '?' + route.query
+            self.request_metrics['upstream_body_bytes'] = len(wire_body)
             # Retry only an explicit HTTP 401 before any response has reached the
             # client. Preserve exact request bytes, beta headers and call IDs.
             # Never replay a partial stream, disconnect, timeout, 403 or 429.
             for attempt in range(2):
-                connection = upstream_connection(endpoint.hostname, timeout=30)
-                self.request_stage = 'upstream_send'
-                connection.request('POST', upstream_path, wire_body, headers)
-                self.request_stage = 'upstream_headers'
-                connection.sock.settimeout(self.server.upstream_timeout)
-                response = connection.getresponse()
+                self.request_metrics['upstream_attempts'] = attempt + 1
+                with self.upstream_phase('upstream_connect'):
+                    connection = upstream_connection(endpoint.hostname, timeout=30)
+                    connection.connect()
+                with self.upstream_phase('upstream_send'):
+                    connection.request('POST', upstream_path, wire_body, headers)
+                with self.upstream_phase('upstream_header_wait'):
+                    connection.sock.settimeout(self.server.upstream_timeout)
+                    response = connection.getresponse()
+                self.request_metrics['upstream_headers_ms'] = self.elapsed_ms()
                 refresher = getattr(self.server, 'token_refresher', None)
                 if response.status != 401 or attempt or not refresher:
                     break
@@ -498,7 +515,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.diagnostic('upstream_401_retry', upstream_status=401)
             del raw, wire_body, request, payload
             self.upstream_status = response.status
-            self.diagnostic('upstream_response', upstream_status=response.status, model=self.usage_model, **features)
+            self.diagnostic('upstream_response', upstream_status=response.status, model=self.usage_model,
+                            **features, **self.request_metrics)
             self.request_stage = 'upstream_read'
             if response.status != 200:
                 self.failure_code = 'upstream_http_error'
@@ -534,32 +552,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.usage_observer.event(result)
                 self.send_json(200, completion(result, self.usage_model))
                 return
-            if 'text/event-stream' not in response.getheader('Content-Type', ''):
-                raise RuntimeError('Expected an upstream event stream.')
-            self.send_response(200)
-            self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
-            self.send_header('Cache-Control', 'no-cache, no-store')
-            self.send_header('Connection', 'close')
-            self.send_header('X-Accel-Buffering', 'no')
-            self.send_header('X-Proxy-Request-Id', self.request_id)
-            self.end_headers()
-            self.stream_started, self.close_connection = True, True
-            adapter = StreamAdapter(self.usage_model, include_usage)
-            self.request_stage = 'upstream_read'
-            for event in iter_sse(response):
-                self.usage_observer.event(event)
-                if event.get('type') == 'error':
-                    self.failure_code = 'upstream_stream_error'
-                    self.send_event(upstream_error(502, json.dumps(event), headers))
-                    return
-                for chunk in adapter.feed(event):
-                    self.send_event(chunk)
-                if adapter.finished:
-                    self.request_stage = 'client_write'
-                    self.wfile.write(b'data: [DONE]\n\n')
-                    self.wfile.flush()
-                    return
-            raise RuntimeError('Upstream stream ended before message_stop.')
+            self.forward_openai_stream(response, headers, include_usage)
         except InvalidRequest as exc:
             self.failure_code = 'invalid_request'
             self.send_json(400, error_body(str(exc)))
@@ -588,9 +581,84 @@ class Handler(BaseHTTPRequestHandler):
 
     def send_event(self, payload):
         self.request_stage = 'client_write'
-        self.wfile.write(('data: ' + json.dumps(payload, ensure_ascii=False) + '\n\n').encode('utf-8'))
+        self.wfile.write(sse_frame(payload))
         self.wfile.flush()
         self.request_stage = 'upstream_read'
+
+    def forward_openai_stream(self, response, headers, include_usage):
+        if 'text/event-stream' not in response.getheader('Content-Type', ''):
+            raise RuntimeError('Expected an upstream event stream.')
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
+        self.send_header('Cache-Control', 'no-cache, no-store')
+        self.send_header('Connection', 'close')
+        self.send_header('X-Accel-Buffering', 'no')
+        self.send_header('X-Proxy-Request-Id', self.request_id)
+        self.end_headers()
+        self.stream_started, self.close_connection = True, True
+        self.request_stage = 'upstream_read'
+        adapter = StreamAdapter(self.usage_model, include_usage)
+        metrics = self.request_metrics
+        metrics.update(stream_event_count=0, stream_write_count=0, stream_ping_count=0,
+                       stream_signed_blocks_out=0, stream_redacted_blocks_out=0)
+        pending = []
+        write_seconds = 0.
+
+        def flush():
+            nonlocal write_seconds
+            if not pending:
+                return
+            body = b''.join(pending)
+            pending.clear()
+            self.request_stage = 'client_write'
+            before = perf_counter()
+            try:
+                self.wfile.write(body)
+                self.wfile.flush()
+            finally:
+                write_seconds += perf_counter() - before
+            metrics['stream_write_count'] += 1
+            self.request_stage = 'upstream_read'
+
+        try:
+            for batch in iter_sse_batches(response):
+                received_ms = self.elapsed_ms()
+                for event in batch:
+                    metrics.setdefault('upstream_first_event_ms', received_ms)
+                    metrics['stream_event_count'] += 1
+                    self.usage_observer.event(event)
+                    if event.get('type') == 'error':
+                        self.failure_code = 'upstream_stream_error'
+                        pending.append(sse_frame(upstream_error(502, json.dumps(event), headers)))
+                        return
+                    if event.get('type') == 'ping':
+                        metrics['stream_ping_count'] += 1
+                    for chunk in adapter.feed(event):
+                        pending.append(sse_frame(chunk))
+                        delta = chunk['choices'][0]['delta'] if chunk['choices'] else {}
+                        for block in delta.get('thinking_blocks', ()):
+                            if block['type'] == 'redacted_thinking':
+                                metrics['stream_redacted_blocks_out'] += 1
+                            elif block.get('signature'):
+                                metrics['stream_signed_blocks_out'] += 1
+                        kind = ('text' if delta.get('content') else 'tool' if delta.get('tool_calls')
+                                else 'reasoning' if delta.get('reasoning_content') else None)
+                        if kind and f'upstream_first_{kind}_ms' not in metrics:
+                            metrics[f'upstream_first_{kind}_ms'] = received_ms
+                            flush()
+                            metrics[f'client_first_{kind}_ms'] = self.elapsed_ms()
+                        elif len(pending) >= 16:
+                            flush()
+                    if adapter.finished:
+                        pending.append(b'data: [DONE]\n\n')
+                        return
+                flush()  # Never wait for more upstream bytes with a client event pending.
+            raise RuntimeError('Upstream stream ended before message_stop.')
+        finally:
+            try:
+                flush()  # Includes the terminal frame, or valid deltas before a malformed frame.
+            finally:
+                metrics['stream_write_ms'] = round(write_seconds * 1000, 3)
 
     def forward_native(self, response, streaming):
         if not streaming:

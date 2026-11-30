@@ -32,7 +32,12 @@ NUMBERS = frozenset('pid supervisor_pid worker_pid port restart_count exit_code 
                    'tool_reference_count max_tokens thinking_budget_tokens beta_count beta_unknown_count '
                    'cache_control_count cache_control_1h_count'.split())
 NUMBERS = NUMBERS | frozenset(('message_role_user_count', 'message_role_assistant_count',
-    'token_refresh_failures',
+    'token_refresh_failures', 'upstream_headers_ms', 'upstream_first_event_ms',
+    'upstream_connect_ms', 'upstream_send_ms', 'upstream_header_wait_ms', 'upstream_attempts', 'upstream_body_bytes',
+    'upstream_first_reasoning_ms', 'upstream_first_text_ms', 'upstream_first_tool_ms',
+    'client_first_reasoning_ms', 'client_first_text_ms', 'client_first_tool_ms',
+    'stream_event_count', 'stream_write_count', 'stream_write_ms', 'stream_ping_count',
+    'stream_signed_blocks_out', 'stream_redacted_blocks_out',
     'message_role_system_count', 'message_role_other_count', 'message_output_config_count',
     'message_effort_count', 'message_timing_count', 'message_clear_at_count',
     'message_unknown_field_count', 'top_level_unknown_field_count',
