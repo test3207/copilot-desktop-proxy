@@ -15,6 +15,14 @@ standalone sign-in, layout migration and redaction. Actual upstream checks are s
 `tests\smoke_test.py`, `tests\smoke_claude.py`, `src\check_authorization.py`,
 `tests\verify_windows_recovery.py`.
 
+## Maintaining this fork
+
+`main` contains the proxy patches. The [Sync upstream workflow](../.github/workflows/sync-upstream.yml)
+fast-forwards `upstream-main` to the original project's `main` each Monday at 03:17 UTC, or on
+manual dispatch. It never pushes to `main`, force-pushes, or deploys to a Dev Box.
+Use the compare link in the workflow summary to review upstream changes and open a pull request
+into `main`; run the offline tests before merging.
+
 ## Layout
 
 - `src\paths.py`: `ROOT` is the installation root. Runtime state and every per-installation identity
