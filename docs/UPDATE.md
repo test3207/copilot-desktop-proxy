@@ -1,5 +1,7 @@
 # 安装与更新
 
+如果是新 Dev Box 且只需要 VS Code + LiteLLM，请按[新 Dev Box 快速上手](../README.md#新-dev-box-快速上手)操作；下面不带参数的安装会配置 Claude 客户端。
+
 **首次安装和以后每次更新都只运行一个命令：**
 
 ```powershell

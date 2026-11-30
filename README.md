@@ -10,6 +10,47 @@ Copilot **Code** account.
 用量统计、后台恢复、诊断、恢复默认配置和离线测试。
 第三方运行时不随 Git 仓库分发；安装脚本会从 Python / Anthropic 官方地址下载。
 
+## 新 Dev Box 快速上手
+
+目标：在一台新的 **Windows x64 Dev Box** 上，用 VS Code 的 LiteLLM 扩展连接本机代理。准备好 Git、VS Code 和完整的 Python 3.11+（含 pip），并使用有 Copilot **Code** 权限、且组织允许用于此客户端的工作账号。每台机器单独登录，不要从旧机器复制凭据或整份 VS Code 设置。
+
+**1. 安装代理。** 在新 Dev Box 的 PowerShell 执行。选本 fork 的 `main`（含 LiteLLM 补丁），不要选只镜像上游的 `upstream-main`。
+
+```powershell
+Set-Location $HOME
+git clone --branch main https://github.com/test3207/copilot-desktop-proxy.git
+if ($LASTEXITCODE -ne 0) { throw 'Clone failed; stop before installing.' }
+Set-Location .\copilot-desktop-proxy
+.\Install.cmd -SignIn -Clients Keep -SkipClaude -SkipInferenceCheck
+```
+
+按提示完成微软工作账号登录。安装汇总应显示 `Sign-in: standalone` 和 `Local check: ready`。这组参数不会新增 Claude 客户端配置，也不会发送计费测试请求。以后更新时，在同一目录运行 `.\Install.cmd -Clients Keep -SkipClaude -SkipInferenceCheck`，无需重新克隆。
+
+**2. 验证本机状态。** 以下命令不调用模型：
+
+```powershell
+Invoke-RestMethod 'http://127.0.0.1:8787/diagnostics' |
+    Select-Object service, credential_source, token_refresh_enabled, token_refresh_state
+```
+
+预期依次为 `copilot-desktop-proxy`、`standalone`、`True`、`ready`。如果不符，先检查安装汇总；不要在 VS Code 中填写微软令牌。
+
+**3. 接入 VS Code。** 在新 Dev Box 安装扩展：
+
+```powershell
+code --install-extension vivswan.litellm-vscode-chat
+```
+
+在**同一台 Dev Box 的 VS Code 窗口**按 `Ctrl+Shift+P`，运行 `LiteLLM: Open Dashboard`，添加并保存下面的服务器。它是机器级配置，不能依赖 Settings Sync 自动带过来。
+
+| 字段 | 值 |
+| --- | --- |
+| 名称 | `copilot-local` |
+| Base URL | `http://127.0.0.1:8787/v1` |
+| API key | 留空 |
+
+运行 `LiteLLM: Sync Models Now`（中文：`LiteLLM: 立即同步模型`）。在聊天模型选择器的 `copilot-local` 分组里选 `claude-opus-5-5[1m]`（账号目录提供时）。上下文和推理档位由代理发布，不用手填。最后在**新会话**发一句短消息；收到回复才算端到端验收，这一步会产生模型用量。
+
 ## 前置条件
 
 - Windows 10/11 x64，以及当前用户可写的安装目录。
@@ -28,7 +69,7 @@ Copilot **Code** account.
 ## 安装与更新：一个入口
 
 ```powershell
-git clone https://github.com/flyrobin620/copilot-desktop-proxy.git
+git clone --branch main https://github.com/test3207/copilot-desktop-proxy.git
 cd copilot-desktop-proxy
 .\Install.cmd
 ```
