@@ -10,6 +10,7 @@ ALIASES = {'copilot-auto': 'opus', 'copilot-opus': 'opus',
 # dotted and hyphenated versions are treated as the same model.
 CONTEXT_1M_DENYLIST = frozenset()
 LITELLM_OUTPUT_RESERVE = 16_000
+VERIFIED_VISION_MODELS = frozenset({'claude-opus-5-5', 'claude-sonnet-5-5'})
 
 
 def use_1m_context(model):
@@ -84,28 +85,33 @@ def public_model_rows(catalog):
 
 
 def litellm_catalog(catalog, *, groups):
-    efforts = {}
+    capabilities = {}
     for entry in catalog:
         raw = entry.get('supported_reasoning_efforts') or '[]'
         levels = json.loads(raw) if isinstance(raw, str) else raw
         if not isinstance(levels, list) or not all(isinstance(level, str) and level for level in levels):
             raise ValueError('Invalid reasoning effort list in model catalog.')
-        efforts[entry['model_id']] = levels
+        model = entry['model_id']
+        info = {'supports_reasoning': bool(levels), 'reasoning_effort_levels': levels}
+        if 'supports_vision' in entry:
+            info['supports_vision'] = entry['supports_vision'] is True
+        elif client_model_id(model) in VERIFIED_VISION_MODELS:
+            info['supports_vision'] = True
+        capabilities[model] = info
 
     rows = []
     for row in public_model_rows(catalog):
         name = row['id']
         upstream = row.get('upstream_model') or row['resolved_model']
-        levels = efforts[upstream]
+        info = capabilities[upstream]
         if groups:
-            rows.append({'model_group': name, 'supported_reasoning_efforts': levels})
+            rows.append({'model_group': name, 'supported_reasoning_efforts': info['reasoning_effort_levels']})
         else:
             # VS Code displays input + output; LiteLLM reserves 16K when no output limit is reported.
             window = 1_000_000 if name.endswith('[1m]') else 200_000
             rows.append({'model_name': name, 'model_info': {
                 'mode': 'chat', 'context_length': window, 'max_input_tokens': window - LITELLM_OUTPUT_RESERVE,
-                'supports_prompt_caching': client_model_id(upstream) == 'claude-opus-5-5',
-                'supports_reasoning': bool(levels), 'reasoning_effort_levels': levels}})
+                'supports_prompt_caching': client_model_id(upstream) == 'claude-opus-5-5', **info}})
     return {'data': rows}
 
 

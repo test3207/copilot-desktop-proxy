@@ -131,9 +131,13 @@ def parse_models(body):
         model_id = item.get('id')
         if not isinstance(model_id, str) or not model_id or len(model_id) > 128:
             continue
-        efforts = ((item.get('capabilities') or {}).get('supports') or {}).get('reasoning_effort') or []
+        supports = (item.get('capabilities') or {}).get('supports') or {}
+        efforts = supports.get('reasoning_effort') or []
         efforts = [value for value in efforts if isinstance(value, str) and len(value) <= 16]
-        models.append({'model_id': model_id, 'supported_reasoning_efforts': json.dumps(efforts)})
+        row = {'model_id': model_id, 'supported_reasoning_efforts': json.dumps(efforts)}
+        if 'vision' in supports:
+            row['supports_vision'] = supports['vision'] is True
+        models.append(row)
     if not models:
         raise RuntimeError('The gateway returned no Messages-capable models.')
     return models

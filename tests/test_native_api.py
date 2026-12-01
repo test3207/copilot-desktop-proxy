@@ -361,6 +361,25 @@ class NativeApiTests(unittest.TestCase):
                 self.assertEqual(response.code, 503)
                 self.assertEqual(json.load(response)['error']['code'], 'invalid_model_catalog')
 
+    def test_litellm_vision_follows_resolved_models_and_gateway_disables(self):
+        models = [{'model_id': 'claude-opus-5.5'}, {'model_id': 'claude-sonnet-5-5'},
+                  {'model_id': 'text-only'}, {'model_id': 'explicit-vision', 'supports_vision': True}]
+        def discovery():
+            with urlopen(self.url + '/v1/model/info', timeout=5) as response:
+                return {r['model_name']: r['model_info'] for r in json.load(response)['data']}
+        with patch('server.load_config', return_value=('https://example.invalid', {}, models)):
+            info = discovery()
+            for name in ('claude-opus-5-5[1m]', 'claude-sonnet-5-5[1m]', 'copilot-sonnet[1m]',
+                         'copilot-opus[1m]', 'copilot-auto', 'copilot-auto[1m]', 'explicit-vision[1m]'):
+                self.assertIs(info[name]['supports_vision'], True, name)
+            self.assertNotIn('supports_vision', info['text-only[1m]'])
+            models[0]['supports_vision'] = False
+            models.append({'model_id': 'claude-sonnet-6'})
+            info = discovery()
+            self.assertIs(info['claude-opus-5-5[1m]']['supports_vision'], False)
+            self.assertIs(info['copilot-auto']['supports_vision'], False)
+            self.assertNotIn('supports_vision', info['copilot-sonnet[1m]'])
+
 
 if __name__ == '__main__':
     unittest.main()

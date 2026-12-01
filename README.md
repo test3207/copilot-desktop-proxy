@@ -51,6 +51,8 @@ code --install-extension vivswan.litellm-vscode-chat
 
 运行 `LiteLLM: Sync Models Now`（中文：`LiteLLM: 立即同步模型`）。在聊天模型选择器的 `copilot-local` 分组里选 `claude-opus-5-5[1m]`（账号目录提供时）。上下文和推理档位由代理发布，不用手填。最后在**新会话**发一句短消息；收到回复才算端到端验收，这一步会产生模型用量。
 
+**粘贴图片：** 同步后，在 LiteLLM Dashboard 展开模型，确认 **Vision: yes**。代理优先使用上游模型目录的 `capabilities.supports.vision`；若目录没有这个字段，已用 PNG 实测的 Opus 5.5、Sonnet 5.5 及当前指向它们的别名仍会声明图片输入。上游显式禁用时不会覆盖，也不会自动给未知版本开启。`Prompt caching` 是独立能力，不影响识图。
+
 ## 前置条件
 
 - Windows 10/11 x64，以及当前用户可写的安装目录。

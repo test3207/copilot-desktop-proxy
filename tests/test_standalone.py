@@ -47,6 +47,16 @@ class GatewayCatalogTests(unittest.TestCase):
     def test_only_messages_models_are_kept_in_gateway_order(self):
         self.assertEqual(app_config.parse_models(GATEWAY_CATALOG), MODELS)
 
+    def test_gateway_vision_is_preserved_and_absence_is_distinct_from_false(self):
+        declarations = [{'vision': True}, {'vision': False}, {}, {'vision': 'false'}]
+        rows = app_config.parse_models({'data': [
+            {'id': f'fixture-{i}', 'supported_endpoints': ['/v1/messages'],
+             'capabilities': {'supports': supports}} for i, supports in enumerate(declarations)]})
+        self.assertIs(rows[0]['supports_vision'], True)
+        self.assertIs(rows[1]['supports_vision'], False)
+        self.assertNotIn('supports_vision', rows[2])
+        self.assertIs(rows[3]['supports_vision'], False)
+
     def test_empty_or_malformed_catalog_is_rejected(self):
         for body in ({}, {'data': 'x'}, {'data': [{'id': 'gpt', 'supported_endpoints': ['/responses']}]}, []):
             with self.subTest(body=body), self.assertRaises(RuntimeError):
