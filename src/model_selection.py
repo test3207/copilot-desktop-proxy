@@ -93,6 +93,8 @@ def litellm_catalog(catalog, *, groups):
             raise ValueError('Invalid reasoning effort list in model catalog.')
         model = entry['model_id']
         info = {'supports_reasoning': bool(levels), 'reasoning_effort_levels': levels}
+        if client_model_id(model) in ('claude-opus-5', 'claude-opus-5-5'):
+            info['max_output_tokens'] = 128_000
         if 'supports_vision' in entry:
             info['supports_vision'] = entry['supports_vision'] is True
         elif client_model_id(model) in VERIFIED_VISION_MODELS:
@@ -107,10 +109,11 @@ def litellm_catalog(catalog, *, groups):
         if groups:
             rows.append({'model_group': name, 'supported_reasoning_efforts': info['reasoning_effort_levels']})
         else:
-            # VS Code displays input + output; LiteLLM reserves 16K when no output limit is reported.
+            # VS Code displays input + output; keep their sum equal to the advertised window.
             window = 1_000_000 if name.endswith('[1m]') else 200_000
+            output = info.get('max_output_tokens', LITELLM_OUTPUT_RESERVE)
             rows.append({'model_name': name, 'model_info': {
-                'mode': 'chat', 'context_length': window, 'max_input_tokens': window - LITELLM_OUTPUT_RESERVE,
+                'mode': 'chat', 'context_length': window, 'max_input_tokens': window - output,
                 'supports_prompt_caching': client_model_id(upstream) == 'claude-opus-5-5', **info}})
     return {'data': rows}
 

@@ -335,12 +335,16 @@ class NativeApiTests(unittest.TestCase):
             public_ids = [row['id'] for row in read('/v1/models')]
             info = {row['model_name']: row['model_info'] for row in read('/v1/model/info')}
             groups = {row['model_group']: row['supported_reasoning_efforts'] for row in read('/model_group/info')}
+            models.append({'model_id': 'claude-opus-6'})
+            updated = {row['model_name']: row['model_info'] for row in read('/v1/model/info')}
         self.assertEqual(list(info), public_ids)
         self.assertEqual(list(groups), public_ids)
-        for model in ('claude-opus-5-5[1m]', 'copilot-auto[1m]', 'copilot-auto', 'copilot-opus[1m]'):
+        for model in ('claude-opus-5[1m]', 'claude-opus-5-5[1m]', 'copilot-auto[1m]', 'copilot-auto', 'copilot-opus[1m]'):
             window = 200_000 if model == 'copilot-auto' else 1_000_000
             self.assertEqual(info[model]['context_length'], window)
-            self.assertEqual(info[model]['max_input_tokens'] + 16_000, window)
+            self.assertEqual(info[model]['max_output_tokens'], 128_000)
+            self.assertEqual(info[model]['max_input_tokens'], window - 128_000)
+        for model in ('claude-opus-5-5[1m]', 'copilot-auto[1m]', 'copilot-auto', 'copilot-opus[1m]'):
             self.assertTrue(info[model]['supports_reasoning'])
             self.assertTrue(info[model]['supports_prompt_caching'])
             self.assertEqual(info[model]['reasoning_effort_levels'], levels)
@@ -350,7 +354,9 @@ class NativeApiTests(unittest.TestCase):
         self.assertFalse(info['copilot-haiku']['supports_reasoning'])
         self.assertFalse(info['copilot-haiku'].get('supports_prompt_caching', False))
         self.assertEqual(groups['copilot-haiku'], [])
-        self.assertNotIn('max_output_tokens', info['copilot-auto'])
+        for other in (info['copilot-haiku'], updated['copilot-auto'], updated['copilot-opus[1m]']):
+            self.assertNotIn('max_output_tokens', other)
+            self.assertEqual(other['max_input_tokens'], other['context_length'] - 16_000)
 
     def test_litellm_discovery_reports_invalid_catalog(self):
         models = [{'model_id': 'claude-opus-5', 'supported_reasoning_efforts': '"not an array"'}]

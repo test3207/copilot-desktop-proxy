@@ -134,7 +134,9 @@ ZIP 用户：在 GitHub 选择 **Code → Download ZIP**，完整解压后双击
 真实 token 只存在于代理进程内存中；代理只监听 `127.0.0.1`，不应暴露到局域网或公网。
 OpenAI 接口支持 Chat Completions，不宣称实现所有 OpenAI API（例如 Responses API）。
 
-在 VS Code 的 LiteLLM 扩展中，将服务器地址设为 `http://127.0.0.1:8787/v1` 后同步模型即可，无需全局能力覆盖。推理档位取自当前模型目录，别名跟随它实际指向的模型；不选择档位时仍使用代理原有的默认策略。带 `[1m]` 的条目发布 1,000,000 token 的客户端总窗口，`copilot-auto`（无后缀）发布 200,000。两者都为扩展默认的输出预算预留 16,000，输入预算分别为 984,000 和 184,000。这是客户端预算，不是上游容量保证，也不改变请求默认输出长度。
+在 VS Code 的 LiteLLM 扩展中，将服务器地址设为 `http://127.0.0.1:8787/v1` 后同步模型即可，无需全局能力覆盖。推理档位取自当前模型目录，别名跟随它实际指向的模型；不选择档位时仍使用代理原有的默认策略。带 `[1m]` 的条目发布 1,000,000 token 的客户端总窗口，`copilot-auto`（无后缀）发布 200,000。
+
+Opus 5.5、Opus 5 及当前指向它们的别名按 [Anthropic 同步 Messages API 规格](https://platform.claude.com/docs/en/models/overview#all-models)显式上报 `max_output_tokens: 128000`，推理与正文共用该额度。`[1m]` 条目因此上报 872,000 输入；200K 的 `copilot-auto` 指向上述模型时上报 72,000 输入。其他模型不声明输出上限，仍为 LiteLLM 的默认输出额度预留 16,000。这是客户端预算，并非 Copilot 网关对最大输出的保证；代理不会把请求中较小的 `max_tokens` 改为 128,000。
 
 代理为 Opus 5.5 及当前指向它的别名声明提示缓存能力。开启 LiteLLM 的 `chat.promptCaching` 后，扩展标记可复用的前缀；OpenAI 兼容接口将内容块、工具定义和工具结果上的短时 `cache_control` 原位转为 Anthropic 标记。未标记的请求不会被主动加缓存，代理不会把提示或回复保存到本地缓存。验证时请在 5 分钟内发送相同的足够长前缀，查看 `/usage` 中的 `cache_creation_input_tokens`（写入）和 `cache_read_input_tokens`（命中）；缓存不减少客户端发送的请求体大小。
 
