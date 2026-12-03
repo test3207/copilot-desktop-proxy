@@ -210,21 +210,40 @@ class ResilienceTests(unittest.TestCase):
 
     def test_remote_429_is_preserved_for_both_api_protocols(self):
         body = b'{"model":"claude-opus-5","messages":[{"role":"user","content":"test"}],"max_tokens":16}'
-        for path in ('/v1/messages', '/v1/chat/completions'):
+        for path, delay in (('/v1/messages', '19'), ('/v1/chat/completions', 'Thu, 03 Dec 2026 06:40:00 GMT')):
             with self.subTest(path=path):
                 upstream = FakeUpstream(FakeResponse(b'{"error":{"type":"rate_limit_error"}}', status=429))
+                headers = {'retry-after': delay, 'anthropic-ratelimit-input-tokens-remaining': '0',
+                           'x-ratelimit-limit-requests': '150', 'set-cookie': 'PRIVATE_COOKIE'}
+                client = http.client.HTTPConnection('127.0.0.1', self.port, timeout=5)
+                self.addCleanup(client.close)
                 with patch('server.load_config', return_value=('https://example.invalid', {}, CATALOG)), \
-                     patch('server.http.client.HTTPSConnection', return_value=upstream):
-                    status, raw = self.post(body, path)
-                self.assertEqual(status, 429)
+                     patch('server.http.client.HTTPSConnection', return_value=upstream) as connect, \
+                     patch.object(upstream.response, 'getheader', side_effect=lambda k, d=None: headers.get(k.lower(), d)):
+                    client.request('POST', path, body, {'Content-Type': 'application/json'})
+                    with client.getresponse() as response:
+                        self.assertEqual(response.status, 429)
+                        self.assertEqual(response.getheader('Retry-After'), delay)
+                        self.assertIsNone(response.getheader('Set-Cookie'))
+                        payload = json.load(response)
+                connect.assert_called_once()
                 self.assertEqual(upstream.captured[0], 'POST')
-                self.assertNotIn(b'concurrency_limit', raw)
+                self.assertEqual(payload['error']['code'], 'upstream_rate_limit')
+                self.assertEqual(payload.get('type'), 'error' if path == '/v1/messages' else None)
         self.wait_for(lambda: self.server.snapshot()['active_connections'] == 0)
         records = [json.loads(line) for line in (self.root/'proxy.log').read_text().splitlines()]
         finished = [record for record in records if record['event'] == 'request_finished']
         self.assertEqual(len(finished), 2)
         self.assertTrue(all(record['upstream_status'] == 429 and record['reason'] == 'upstream_http_error'
                             for record in finished))
+        errors = [record for record in records if record['event'] == 'upstream_http_error']
+        self.assertEqual([r['retry_after_kind'] for r in errors], ['seconds', 'http_date'])
+        self.assertEqual(errors[0]['retry_after_seconds'], 19)
+        self.assertEqual(errors[1]['retry_after_at'], '2026-12-03T06:40:00+00:00')
+        for record in errors:
+            self.assertEqual(record['anthropic_input_tokens_remaining'], 0)
+            self.assertEqual(record['x_ratelimit_requests_limit'], 150)
+        self.assertNotIn('PRIVATE_COOKIE', json.dumps(records))
 
     def test_upstream_timeout_is_logged_without_exception_or_request_contents(self):
         with patch('server.load_config', return_value=('https://example.invalid', {}, CATALOG)), \

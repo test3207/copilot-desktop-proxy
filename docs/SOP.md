@@ -20,6 +20,23 @@
 401 运行 `shortcuts\Sign In.cmd` 重新登录；403、429、400 结合实际上游状态和兼容范围判断。
 本地健康接口就绪并不证明推理成功。
 
+### 检查上游 429
+
+在仓库根目录读取最近一次 429（只读，不发送模型请求）：
+
+```powershell
+Get-ChildItem -File -Filter 'proxy.log*' |
+    Select-String -SimpleMatch '"event": "upstream_http_error"' |
+    ForEach-Object { $_.Line | ConvertFrom-Json } |
+    Where-Object upstream_status -eq 429 |
+    Sort-Object time -Descending | Select-Object -First 1 |
+    Format-List time,request_id,upstream_status,upstream_error_type,upstream_error_code,retry_after*,anthropic_*,x_ratelimit_*
+```
+
+`upstream_status: 429` 表示 Copilot 网关返回了限流，不是本机代理拒绝；用 `request_id` 可关联同一请求的模型和状态。代理不重试 429。对 Messages 和 Chat Completions，代理将有效的上游 `Retry-After`（秒或 HTTP 日期）返回客户端；没有有效标准值时也接受 `retry-after-ms`，向上取整为秒。`retry_after_kind` 为 `absent` 或 `invalid` 时不猜等待时间；更新前的日志没有该字段。客户端是否按提示等待由客户端决定。
+
+日志只记录上游实际提供的已知数字计数器：`anthropic_*` 可区分请求、总 token、输入和输出 token，`x_ratelimit_*` 可区分请求和总 token；`*_limit` 是上报的额度，`*_remaining` 是上报的余量。缺失不等于零；即使余量为零也不一定是唯一原因（部分 token 计数器会取整）。没有额度信息时，本机不能判断是账号、租户、模型还是共享容量限制，需由服务方核实。不保存原始响应头或错误正文。
+
 `Stop Proxy.cmd` 停止代理与自动恢复；显式启动前保持停止。
 `Restore Claude Defaults.cmd` 撤销 CLI/Agency 集成；`Restore Claude Desktop.cmd` 撤销 App 集成。
 两者保留不属于本项目的设置和会话。恢复后重新打开终端或 App。

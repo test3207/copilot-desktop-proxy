@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from diagnostics import BETA_FAMILIES, ENUMS, EventLog, request_metadata, safe_record, upstream_error_metadata
+from diagnostics import BETA_FAMILIES, ENUMS, EventLog, rate_limit_response, request_metadata, safe_record, upstream_error_metadata
 
 
 class RequestMetadataTests(unittest.TestCase):
@@ -230,6 +230,26 @@ class RequestMetadataTests(unittest.TestCase):
             self.assertEqual(upstream_error_metadata(raw)['upstream_error_type'], 'absent')
         for raw in (b'<html>PRIVATE_BODY</html>', b'\xff', None, b'[' * 2000):
             self.assertEqual(upstream_error_metadata(raw), {'upstream_error_json': False})
+
+    def test_rate_limit_uses_only_valid_upstream_waits_and_numeric_counter_headers(self):
+        for headers, kind, expected in (
+                ({}, 'absent', None),
+                ({'Retry-After': '-1', 'retry-after-ms': '1.5'}, 'invalid', None),
+                ({'Retry-After': '1\r\nPRIVATE: 1'}, 'invalid', None),
+                ({'Retry-After': 'Thu, 03 Dec 2026 06:40:00 GMT X'}, 'invalid', None),
+                ({'retry-after-ms': '1001'}, 'milliseconds', '2'),
+                ({'Retry-After': '0', 'retry-after-ms': '1001'}, 'seconds', '0'),
+                ({'Retry-After': 'Sunday, 06-Nov-94 08:49:37 GMT'}, 'http_date', 'Sun, 06 Nov 1994 08:49:37 GMT'),
+                ({'Retry-After': 'Sun Nov  6 08:49:37 1994'}, 'http_date', 'Sun, 06 Nov 1994 08:49:37 GMT')):
+            with self.subTest(kind=kind, expected=expected):
+                reply, fields = rate_limit_response({**headers, 'x-ratelimit-remaining-tokens': 'PRIVATE',
+                    'x-ratelimit-remaining-requests': '0', 'authorization': 'PRIVATE'}.get)
+                self.assertEqual(reply, {} if expected is None else {'Retry-After': expected})
+                self.assertEqual(fields['retry_after_kind'], kind)
+                self.assertEqual(fields['x_ratelimit_requests_remaining'], 0)
+                self.assertNotIn('x_ratelimit_tokens_remaining', fields)
+                self.assertEqual(fields, safe_record(fields))
+                self.assertNotIn('PRIVATE', json.dumps(fields))
 
     def test_exporter_and_log_reject_unknown_values_even_for_known_fields(self):
         self.assertEqual(safe_record(dict.fromkeys(ENUMS, 'PRIVATE')), {})

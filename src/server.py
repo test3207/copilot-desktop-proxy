@@ -21,7 +21,7 @@ from app_config import load_config, set_upstream_proxy, upstream_connection
 from usage_store import UsageStore, UsageObserver
 from model_selection import resolve_model, replace_model, default_auto_model, public_model_rows, litellm_catalog
 from diagnostics import (EventLog, exception_fields, load_options, public_options, resources, PACKAGE_VERSION,
-                         request_metadata, upstream_error_metadata)
+                         rate_limit_response, request_metadata, upstream_error_metadata)
 from parent_lifetime import watch_parent
 from authorization import AuthorizationMonitor, credential_timing, rejection_category, account_selection
 from native_compat import (adapt_context_management, adapt_thinking_display, adapt_cache_ttl, adapt_tool_search_beta,
@@ -524,8 +524,10 @@ class Handler(BaseHTTPRequestHandler):
                 # Exact PROD prompt-scan 413 -> 400 "prompt is too long" so Claude Code compacts; see native_compat.
                 too_large = adapt_prompt_too_large(response.status, raw, upstream_host=endpoint.hostname,
                     enabled=native and getattr(self.server, 'options', {}).get('loki_prompt_too_large_compat', True))
+                retry_headers, limit_fields = rate_limit_response(response.getheader) if response.status == 429 else ({}, {})
                 self.diagnostic('upstream_http_error', upstream_status=response.status,
-                                prompt_too_large_compat_applied=too_large is not None, **upstream_error_metadata(raw))
+                                prompt_too_large_compat_applied=too_large is not None, **upstream_error_metadata(raw),
+                                **limit_fields)
                 if too_large:
                     self.send_json(*too_large)
                     return
@@ -537,7 +539,7 @@ class Handler(BaseHTTPRequestHandler):
                 error = upstream_error(response.status, raw, headers, response.getheader('WWW-Authenticate', ''))
                 if native:
                     error = {'type': 'error', 'error': error['error']}
-                self.send_json(response.status, error)
+                self.send_json(response.status, error, retry_headers)
                 return
             if native:
                 self.forward_native(response, self.usage_streaming)
