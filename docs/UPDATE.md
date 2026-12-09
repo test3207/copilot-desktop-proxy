@@ -1,5 +1,7 @@
 # 安装与更新
 
+如果是新 Dev Box 且只需要 VS Code + LiteLLM，请按[新 Dev Box 快速上手](../README.md#新-dev-box-快速上手)操作；下面不带参数的安装会配置 Claude 客户端。
+
 **首次安装和以后每次更新都只运行一个命令：**
 
 ```powershell
@@ -46,8 +48,34 @@
 | `-UpstreamProxy http://host:port` / `none` | 出站 HTTP 代理（网关请求、微软登录、运行时下载和 pip），`none` 恢复直连 |
 | `-SignInBypassProxy On` / `Off` | 设置了出站代理时，微软登录是否绕过代理直连 |
 | `-Port <端口>` | 本地监听端口（默认 8787），同时迁移已配置的 Claude 网关 |
+| `-ThinkingCacheTtlSeconds <秒>` | `-1` 启用本机加密持久化；`0` 关闭；正整数为滑动内存 TTL（默认 `604800` 秒） |
 
-以上三项会保存到 `proxy-options.json`，以后不带这些参数运行也保持不变。
+端口、出站代理、登录绕过和续接缓存设置保存在 `proxy-options.json`，下次不传时保留。
+
+### 长期续聊
+
+在可信 Windows 机器上运行 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\install.ps1 -Clients Keep -ThinkingCacheTtlSeconds -1`。启用后，新记录可跨代理重启且不按年龄过期；旧进程的内存不会迁移。每个安装最多保留 8,192 条、64 MiB 加密载荷，达到任一上限按最近使用时间淘汰。
+
+数据库位于 `%USERPROFILE%\.copilot-desktop-proxy\continuations\<安装标识>\cache.sqlite3`，按 Windows 当前用户用 DPAPI 加密续接块（可能包含思考摘要、签名或不透明数据）。键是本地范围和消息前缀的摘要，不保存完整提问、普通回答、登录令牌或明文会话 ID；数据库不进 Git、发布包或诊断包。关闭后不会自动擦除旧数据；需清理时先停止代理，只删除对应安装的 `continuations` 子目录，不要删除 `auth`。其他机器或 Windows 用户不应复制或复用此库。
+
+**OpenAI 兼容客户端**：每个聊天新建 UUID（v4 或 v7），恢复同一聊天时沿用。三种等价传法：本机 Base URL `http://127.0.0.1:8787/sessions/<UUID>/v1`、请求头 `X-Proxy-Session-Id: <UUID>`（或 `X-LiteLLM-Session-Id`）、请求体 `metadata.session_id`。不要给所有聊天配同一个固定 UUID；相互冲突的标识不读写缓存，分叉聊天应换 UUID。会话 URL 的前缀不会发送给网关。
+
+本机 Copilot CLI 的 OpenAI BYOK 示例（仅设置当前终端）：
+
+```powershell
+$chatId = [guid]::NewGuid().ToString()  # 新聊天生成；续聊复用原值
+$env:COPILOT_PROVIDER_BASE_URL = "http://127.0.0.1:8787/sessions/$chatId/v1"
+$env:COPILOT_PROVIDER_TYPE = 'openai'
+$env:COPILOT_PROVIDER_WIRE_API = 'completions'
+$env:COPILOT_MODEL = 'claude-opus-5-5[1m]'
+$env:COPILOT_PROVIDER_MAX_PROMPT_TOKENS = '968000'
+$env:COPILOT_PROVIDER_MAX_OUTPUT_TOKENS = '32000'
+copilot
+```
+
+下次使用原来的 Base URL 和 CLI 自己的 `copilot --resume`：前者选择续接缓存，后者加载实际消息历史。CLI 默认 GitHub 路由不经过本代理。中间还有 LiteLLM 网关时，需要确认它把会话标识传到本代理，并保留工具调用 ID 和消息顺序。
+
+**自动工具续接**：LiteLLM VS Code 的 `vscode-chat-*` 是窗口和开场消息的派生值，不能独立区分聊天。对此模式，或显式设置 `X-Proxy-Session-Id: auto` 的客户端，代理给适合的工具 ID 附上随机标识（本机保留 `__cdp1_` 后缀格式），网关收到的仍是原始 ID。两个相同开场的聊天不会共享标识。客户端必须把带标识的 ID 在历史中原样带回；纯文字、ID 被改写或历史被压缩时应使用显式 UUID。没有可靠标识或账号绑定时仍正常转发，不恢复其他会话的数据。`request_finished.thinking_cache_scoped` 表示有隔离范围；`thinking_cache_restored_count` 才表示实际恢复。两者都不代表后端提示缓存命中，也不保证消除 429。
 
 ## 需要你注意的情况
 

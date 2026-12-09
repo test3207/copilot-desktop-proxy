@@ -1,0 +1,27 @@
+name: Sync upstream
+
+on:
+  schedule:
+    - cron: '17 3 * * 1'
+  workflow_dispatch:
+
+jobs:
+  mirror:
+    if: github.repository == 'test3207/copilot-desktop-proxy'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Fast-forward the upstream-main review branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh auth setup-git --hostname github.com
+          git init --bare "$RUNNER_TEMP/mirror.git"
+          cd "$RUNNER_TEMP/mirror.git"
+          git fetch --no-tags https://github.com/flyrobin620/copilot-desktop-proxy.git refs/heads/main
+          git push "https://github.com/${GITHUB_REPOSITORY}.git" FETCH_HEAD:refs/heads/upstream-main
+          echo "[Review upstream changes](https://github.com/${GITHUB_REPOSITORY}/compare/main...upstream-main?expand=1)" >> "$GITHUB_STEP_SUMMARY"

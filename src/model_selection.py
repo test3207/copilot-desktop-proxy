@@ -9,6 +9,9 @@ ALIASES = {'copilot-auto': 'opus', 'copilot-opus': 'opus',
 # All models default to 1M. Add exact model IDs here only to opt them out;
 # dotted and hyphenated versions are treated as the same model.
 CONTEXT_1M_DENYLIST = frozenset()
+LITELLM_OUTPUT_RESERVE = 16_000
+LITELLM_OPUS_OUTPUT_TOKENS = 32_000
+VERIFIED_VISION_MODELS = frozenset({'claude-opus-5-5', 'claude-sonnet-5-5'})
 
 
 def use_1m_context(model):
@@ -56,6 +59,64 @@ def resolve_model(model, catalog):
     if not candidates:
         raise ValueError('The desktop catalog has no supported ' + family + ' model.')
     return max(candidates)[1]
+
+
+def public_model_rows(catalog):
+    rows = []
+    for entry in catalog:
+        name = entry['model_id']
+        rows.append({'id': default_client_model_id(name), 'object': 'model', 'type': 'model',
+                     'display_name': name.replace('claude-', 'Claude ').replace('opus-', 'Opus ').replace('sonnet-', 'Sonnet ').replace('haiku-', 'Haiku '),
+                     'description': 'Copilot desktop · fixed version' + (' · 1M CLI window' if use_1m_context(name) else ''),
+                     'upstream_model': name, 'created': 0, 'owned_by': 'microsoft-copilot'})
+    for alias in ALIASES:
+        try:
+            resolved = resolve_model(alias, catalog)
+        except ValueError:
+            continue  # No model from this family in the current catalog.
+        large = use_1m_context(resolved)
+        row = {'id': alias + ('[1m]' if large else ''), 'object': 'model', 'type': 'model',
+               'display_name': alias.replace('copilot-', 'Copilot ').title() +
+                               (' (1M CLI window)' if large else ' (standard CLI window)'),
+               'resolved_model': resolved, 'created': 0, 'owned_by': 'microsoft-copilot'}
+        rows.append(row)
+        if alias == 'copilot-auto' and large:
+            rows.append({**row, 'id': alias, 'display_name': 'Copilot Auto (200K CLI window)'})
+    return rows
+
+
+def litellm_catalog(catalog, *, groups):
+    capabilities = {}
+    for entry in catalog:
+        raw = entry.get('supported_reasoning_efforts') or '[]'
+        levels = json.loads(raw) if isinstance(raw, str) else raw
+        if not isinstance(levels, list) or not all(isinstance(level, str) and level for level in levels):
+            raise ValueError('Invalid reasoning effort list in model catalog.')
+        model = entry['model_id']
+        info = {'supports_reasoning': bool(levels), 'reasoning_effort_levels': levels}
+        if client_model_id(model) in ('claude-opus-5', 'claude-opus-5-5'):
+            info['max_output_tokens'] = LITELLM_OPUS_OUTPUT_TOKENS
+        if 'supports_vision' in entry:
+            info['supports_vision'] = entry['supports_vision'] is True
+        elif client_model_id(model) in VERIFIED_VISION_MODELS:
+            info['supports_vision'] = True
+        capabilities[model] = info
+
+    rows = []
+    for row in public_model_rows(catalog):
+        name = row['id']
+        upstream = row.get('upstream_model') or row['resolved_model']
+        info = capabilities[upstream]
+        if groups:
+            rows.append({'model_group': name, 'supported_reasoning_efforts': info['reasoning_effort_levels']})
+        else:
+            # VS Code displays input + output; keep their sum equal to the advertised window.
+            window = 1_000_000 if name.endswith('[1m]') else 200_000
+            output = info.get('max_output_tokens', LITELLM_OUTPUT_RESERVE)
+            rows.append({'model_name': name, 'model_info': {
+                'mode': 'chat', 'context_length': window, 'max_input_tokens': window - output,
+                'supports_prompt_caching': client_model_id(upstream) == 'claude-opus-5-5', **info}})
+    return {'data': rows}
 
 
 def replace_model(raw, model):

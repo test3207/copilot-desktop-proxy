@@ -104,7 +104,8 @@ class InstallerGatewayTests(unittest.TestCase):
     def setUp(self):
         self.temp = TemporaryDirectory(prefix="gateway install ' ")
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        # PowerShell writes the long path; TEMP may be an 8.3 short path.
+        self.root = Path(self.temp.name).resolve()
         for folder in ('src', 'scripts', 'config', 'profile', 'local', 'roaming'):
             (self.root / folder).mkdir()
         script = (ROOT / 'scripts/install.ps1').read_text(encoding='utf-8-sig')
@@ -179,9 +180,10 @@ raise SystemExit(module.main())
         options.write_text(json.dumps({'upstream_timeout': 900}))
         secret = 'http://user:PRIVATE_SECRET@proxy.example:8121'
         output = self.run_install('-Clients', 'Keep', '-UpstreamProxy', secret,
-                                  '-SignInBypassProxy', 'On', '-Port', '18787')
+                                  '-SignInBypassProxy', 'On', '-Port', '18787', '-ThinkingCacheTtlSeconds', '-1')
         self.assertEqual(json.loads(options.read_text()), {'upstream_timeout': 900, 'upstream_proxy': secret,
-                                                           'sign_in_bypass_proxy': True, 'port': 18787})
+                                                           'sign_in_bypass_proxy': True, 'port': 18787,
+                                                           'thinking_cache_ttl_seconds': -1})
         self.assertNotIn('PRIVATE_SECRET', output)
         self.assertIn('via HTTP proxy', output)
         before = (options.read_bytes(), options.stat().st_mtime_ns)
@@ -189,7 +191,7 @@ raise SystemExit(module.main())
         self.assertEqual(before, (options.read_bytes(), options.stat().st_mtime_ns))
         output = self.run_install('-Clients', 'Keep', '-UpstreamProxy', 'none', '-SignInBypassProxy', 'Off')
         self.assertEqual(json.loads(options.read_text()), {'upstream_timeout': 900, 'sign_in_bypass_proxy': False,
-                                                           'port': 18787})
+                                                           'port': 18787, 'thinking_cache_ttl_seconds': -1})
         self.assertIn('direct', output)
 
     def test_invalid_upstream_proxy_fails_before_any_write(self):

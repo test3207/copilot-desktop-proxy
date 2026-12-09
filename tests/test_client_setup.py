@@ -49,7 +49,8 @@ class ClientLauncherTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="claude clients ' ")
         self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
+        # PowerShell writes the long path; TEMP may be an 8.3 short path.
+        self.root = Path(self.temp.name).resolve()
         self.settings = self.root / 'user settings.json'
         self.documents = self.root / 'user documents'
         self.events_path = self.root / 'events.jsonl'

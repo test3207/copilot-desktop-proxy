@@ -4,6 +4,7 @@ ROOT is the installation (repository) root. Runtime state, logs and every
 per-installation identity (auth profile, scheduled task, lifecycle mutex)
 stay keyed to ROOT, so reorganizing source folders never orphans them.
 """
+import hashlib
 import json
 from pathlib import Path
 
@@ -11,6 +12,11 @@ SRC = Path(__file__).resolve().parent
 ROOT = SRC.parent
 CONFIG = ROOT / 'config'
 SCRIPTS = ROOT / 'scripts'
+
+
+def private_install_dir(kind, root=ROOT):
+    identity = hashlib.sha256(str(root.resolve()).casefold().encode()).hexdigest()[:24]
+    return Path.home() / '.copilot-desktop-proxy' / kind / identity
 
 
 def proxy_port(root=ROOT, default=8787):

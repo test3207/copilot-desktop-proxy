@@ -48,7 +48,8 @@ param(
     # On = Microsoft sign-in connects directly even with -UpstreamProxy. Keep = unchanged.
     [ValidateSet('Keep', 'On', 'Off')][string]$SignInBypassProxy = 'Keep',
     # Local listener port (1-65535). Saved; later runs keep it.
-    [ValidateRange(1, 65535)][int]$Port
+    [ValidateRange(1, 65535)][int]$Port,
+    [ValidateRange(-1, 2592000)][int]$ThinkingCacheTtlSeconds
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -113,6 +114,9 @@ function Update-ProxyOptions {
     }
     if ($SignInBypassProxy -ne 'Keep') { $changes['sign_in_bypass_proxy'] = $SignInBypassProxy -eq 'On' }
     if ($script:InstallParameters.ContainsKey('Port')) { $changes['port'] = $Port }
+    if ($script:InstallParameters.ContainsKey('ThinkingCacheTtlSeconds')) {
+        $changes['thinking_cache_ttl_seconds'] = $ThinkingCacheTtlSeconds
+    }
     if (-not $changes.Count) { return $false }
     $changed = $false
     foreach ($key in $changes.Keys) {

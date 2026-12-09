@@ -1,6 +1,7 @@
 """Bounded, metadata-only diagnostics. Never log exception text, bodies or headers."""
 import ctypes
 from datetime import datetime, timezone
+from email.utils import format_datetime, parsedate_to_datetime
 import json
 import logging
 from logging.handlers import RotatingFileHandler
@@ -14,13 +15,23 @@ DEFAULT_OPTIONS = {'port': 8787, 'upstream_timeout': 600, 'client_timeout': 60, 
                    'loki_thinking_display_compat': True, 'loki_cache_ttl_compat': True,
                    'loki_tool_search_beta_compat': True, 'loki_fallback_credit_beta_compat': True,
                    'loki_prompt_too_large_compat': True,
+                   'thinking_cache_ttl_seconds': 7 * 24 * 3600,
+                   'openai_rate_limit_retry_seconds': 65,
                    # Optional outbound HTTP proxy for gateway traffic; "" connects directly.
                    'upstream_proxy': '',
                    # true: Microsoft sign-in (MSAL) connects directly even when upstream_proxy is set.
                    'sign_in_bypass_proxy': False}
-RANGES = {'port': (1, 65535), 'upstream_timeout': (30, 1800), 'client_timeout': (5, 300)}
+RANGES = {'port': (1, 65535), 'upstream_timeout': (30, 1800), 'client_timeout': (5, 300),
+          'thinking_cache_ttl_seconds': (-1, 30 * 24 * 3600), 'openai_rate_limit_retry_seconds': (0, 300)}
 # Upgrades may retain their existing options file. These fields no longer limit requests.
 LEGACY_CAPACITY_OPTIONS = frozenset(('max_concurrency', 'max_connections'))
+RATE_LIMIT_COUNTERS = {
+    f'anthropic-ratelimit-{bucket}-{field}': f'anthropic_{bucket.replace("-", "_")}_{field}'
+    for bucket in ('requests', 'tokens', 'input-tokens', 'output-tokens') for field in ('limit', 'remaining')
+} | {
+    f'x-ratelimit-{field}-{bucket}': f'x_ratelimit_{bucket}_{field}'
+    for bucket in ('requests', 'tokens') for field in ('limit', 'remaining')
+}
 NUMBERS = frozenset('pid supervisor_pid worker_pid port restart_count exit_code delay retry_seconds '
                    'failures refused_failures duration_ms body_bytes upstream_status status active_requests active_connections '
                    'rejected_requests rejected_connections completed_requests uptime_seconds threads rss_mb '
@@ -33,7 +44,12 @@ NUMBERS = frozenset('pid supervisor_pid worker_pid port restart_count exit_code 
                    'tool_reference_count max_tokens thinking_budget_tokens beta_count beta_unknown_count '
                    'cache_control_count cache_control_1h_count'.split())
 NUMBERS = NUMBERS | frozenset(('message_role_user_count', 'message_role_assistant_count',
-    'token_refresh_failures',
+    'token_refresh_failures', 'upstream_headers_ms', 'upstream_first_event_ms',
+    'upstream_connect_ms', 'upstream_send_ms', 'upstream_header_wait_ms', 'upstream_attempts', 'upstream_body_bytes',
+    'upstream_first_reasoning_ms', 'upstream_first_text_ms', 'upstream_first_tool_ms',
+    'client_first_reasoning_ms', 'client_first_text_ms', 'client_first_tool_ms',
+    'stream_event_count', 'stream_write_count', 'stream_write_ms', 'stream_ping_count',
+    'stream_signed_blocks_out', 'stream_redacted_blocks_out',
     'message_role_system_count', 'message_role_other_count', 'message_output_config_count',
     'message_effort_count', 'message_timing_count', 'message_clear_at_count',
     'message_unknown_field_count', 'top_level_unknown_field_count',
@@ -41,7 +57,9 @@ NUMBERS = NUMBERS | frozenset(('message_role_user_count', 'message_role_assistan
     'content_tool_use_count', 'content_tool_result_count', 'content_tool_addition_count',
     'content_tool_removal_count', 'content_image_count', 'content_document_count',
     'content_other_count', 'inline_tool_definition_count', 'tool_strict_count',
-    'tool_schema_non_object_count', 'cache_control_scope_count'))
+    'tool_schema_non_object_count', 'cache_control_scope_count', 'retry_after_seconds',
+    'thinking_cache_ttl_seconds', 'openai_rate_limit_retry_seconds', 'thinking_cache_restored_count',
+    'upstream_429_retries', 'upstream_retry_wait_ms', *RATE_LIMIT_COUNTERS.values()))
 WORDS = frozenset('event phase recorded_phase reason stage error_type outcome protocol model task_state '
                   'credential_timing upstream_error_category database_selection token_refresh_state credential_source'.split())
 BOOLEANS = frozenset(('streaming', 'logging_healthy', 'usage_recording_healthy', 'stop_requested',
@@ -49,6 +67,7 @@ BOOLEANS = frozenset(('streaming', 'logging_healthy', 'usage_recording_healthy',
                       'token_refresh_enabled', 'token_refresh_running',
                       'worker_alive', 'in_startup_grace',
                       'state_stale', 'task_exists', 'task_enabled', 'task_owned', 'task_available', 'recovery_armed',
+                      'thinking_cache_scoped', 'thinking_cache_unavailable',
                       'local_throttling', 'credential_readable', 'selected_database_exists', 'matches_saved_account',
                       'matches_recovery_account', 'account_selection_check_failed', 'upstream_access_verified',
                       'authorization_monitor_running', 'authorization_logging_healthy', 'credential_read_recovered',
@@ -74,7 +93,9 @@ ENUMS = {
                             'not_found_error', 'rate_limit_error', 'api_error', 'overloaded_error', 'other'),
     'upstream_error_code': ('absent', 'invalid_request', 'invalid_request_error', 'bad_request',
                             'context_length_exceeded', 'model_not_found', 'unsupported_parameter',
-                            'InvalidRequest', 'BadRequest', 'invalid_body', 'prompt_dlp_content_too_large', 'other'),
+                            'InvalidRequest', 'BadRequest', 'invalid_body', 'prompt_dlp_content_too_large',
+                            'insufficient_quota', 'rate_limit_exceeded', 'TooManyRequests', 'other'),
+    'retry_after_kind': ('absent', 'invalid', 'seconds', 'http_date', 'milliseconds'),
     'speed_mode': ('absent', 'standard', 'fast', 'other'),
     'thinking_display_mode': ('absent', 'summarized', 'omitted', 'highlights', 'updates', 'other'),
 }
@@ -186,7 +207,7 @@ def safe_record(record):
         elif key in ('time', 'updated_at', 'last_boot', 'collected_at', 'task_last_run', 'task_next_run',
                      'credential_expires_at', 'credential_issued_at', 'credential_observed_at',
                      'previous_credential_expires_at', 'previous_credential_observed_at',
-                     'authorization_last_sample_at') and isinstance(value, str) and re.fullmatch(r'[0-9T:.+Z-]{20,40}', value):
+                     'authorization_last_sample_at', 'retry_after_at') and isinstance(value, str) and re.fullmatch(r'[0-9T:.+Z-]{20,40}', value):
             safe[key] = value
         elif key == 'version' and isinstance(value, str) and re.fullmatch(r'\d+\.\d+\.\d+', value):
             safe[key] = value
@@ -332,6 +353,67 @@ def request_metadata(payload, path, beta_header):
 # Exact upstream wording for a refused anthropic-beta value (PROD, 2026-11-09). Only this
 # boolean is recorded; the message itself and the refused value are never logged.
 UPSTREAM_BETA_UNSUPPORTED = 'The requested anthropic-beta feature is not supported.'
+
+
+def _header_uint(value):
+    if value is not None and re.fullmatch(r'[0-9]{1,15}', value.strip(' \t')):
+        return int(value)
+    return None
+
+
+def _http_retry_date(value):
+    if not 24 <= len(value) <= 33 or not value.isascii() or not value.isprintable():
+        return None
+    try:
+        date = parsedate_to_datetime(value).replace(tzinfo=timezone.utc)
+    except (ValueError, OverflowError):
+        return None
+    # The email parser accepts trailing text. Round-trip only HTTP's three date formats.
+    canonical = format_datetime(date, usegmt=True)
+    weekday, day, month, year, clock, _ = canonical.split()
+    long_day = ('Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday')[date.weekday()]
+    if value in (canonical, f'{long_day}, {day}-{month}-{year[-2:]} {clock} GMT',
+                 f'{weekday[:3]} {month} {date.day:2} {clock} {year}'):
+        return date
+    return None
+
+
+def rate_limit_response(getheader):
+    """Return only the client cooldown and bounded evidence from an upstream 429."""
+    fields = {}
+    for header, field in RATE_LIMIT_COUNTERS.items():
+        count = _header_uint(getheader(header))
+        if count is not None:
+            fields[field] = count
+    raw = getheader('Retry-After')
+    seconds = _header_uint(raw)
+    if seconds is not None:
+        return {'Retry-After': str(seconds)}, dict(fields, retry_after_kind='seconds', retry_after_seconds=seconds)
+    if raw is not None:
+        date = _http_retry_date(raw.strip(' \t'))
+        if date is not None:
+            return {'Retry-After': format_datetime(date, usegmt=True)}, dict(
+                fields, retry_after_kind='http_date', retry_after_at=date.isoformat())
+    raw_ms = getheader('retry-after-ms')
+    millis = _header_uint(raw_ms)
+    if millis is not None:
+        seconds = (millis + 999) // 1000
+        return {'Retry-After': str(seconds)}, dict(fields, retry_after_kind='milliseconds', retry_after_seconds=seconds)
+    return {}, dict(fields, retry_after_kind='absent' if raw is None and raw_ms is None else 'invalid')
+
+
+def rate_limit_wait_seconds(getheader, limit_fields, now=None):
+    """Exact positive cooldown duration in seconds from an upstream 429, or None."""
+    kind = limit_fields.get('retry_after_kind')
+    if kind == 'seconds':
+        return float(limit_fields['retry_after_seconds'])
+    if kind == 'milliseconds':
+        millis = _header_uint(getheader('retry-after-ms'))
+        return millis / 1000.0 if millis is not None else float(limit_fields['retry_after_seconds'])
+    if kind == 'http_date':
+        current = datetime.now(timezone.utc) if now is None else now
+        return (datetime.fromisoformat(limit_fields['retry_after_at']) - current).total_seconds()
+    return None
 
 
 def upstream_error_metadata(raw):

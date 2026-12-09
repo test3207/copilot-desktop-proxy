@@ -40,6 +40,9 @@ class FakeUpstream:
     def settimeout(self, _timeout):
         pass
 
+    def connect(self):
+        pass
+
     def request(self, method, path, body, headers):
         self.captured = method, path, body, headers
 
@@ -84,6 +87,20 @@ class NativeApiTests(unittest.TestCase):
         self.assertEqual(path, '/api/v1/llmapi/v1/messages?beta=true')
         self.assertEqual(wire, body)
         self.assertEqual(headers['anthropic-beta'], 'interleaved-thinking-2025-05-14')
+
+    def test_openai_alias_encodes_compact_utf8_without_rewriting_raw_json(self):
+        text = ('中文🙂' * 256) + '"\\\n\ud800'
+        body = json.dumps({'messages': [{'role': 'user', 'content': text}], 'model': 'copilot-auto[1m]'}).encode()
+        upstream = FakeUpstream(FakeResponse(b'{"type":"message","content":[]}'))
+        with patch('server.replace_model', side_effect=AssertionError('OpenAI must serialize only the converted payload')):
+            self.post('/v1/chat/completions', body, upstream)
+        wire = upstream.captured[2]
+        payload = json.loads(wire.decode('utf-8'))
+        self.assertEqual(payload['model'], 'claude-opus-5')
+        self.assertEqual(payload['messages'][0]['content'], [{'type': 'text', 'text': text}])
+        self.assertIn('中文🙂'.encode(), wire)
+        self.assertNotIn(b'": ', wire)
+        self.assertLess(len(wire), len(json.dumps(payload).encode()) * 0.65)
 
     def test_cache_ttl_compat_on_desktop_cli_and_count_routes(self):
         body = b'{"model":"copilot-auto[1m]","max_tokens":32,"system":[{"type":"text","text":"fixture","cache_control":{"type":"ephemeral","ttl":"1h"}}],"messages":[{"role":"user","content":"hi"}]}'
@@ -231,6 +248,30 @@ class NativeApiTests(unittest.TestCase):
             self.assertEqual(payload['system'], [{'type': 'text', 'text': marker + '-system'}])
             self.assertEqual([tool['name'] for tool in payload['tools']], [marker])
 
+    def test_openai_litellm_breakpoints_reach_the_native_wire(self):
+        marker = {'type': 'ephemeral'}
+        timed = {**marker, 'ttl': '5m'}
+        schema = {'type': 'object', 'properties': {'cache_control': {'type': 'string'}}}
+        request = {'model': 'claude-opus-5', 'max_tokens': 16, 'messages': [
+            {'role': 'system', 'content': [{'type': 'text', 'text': 'system', 'cache_control': marker}]},
+            {'role': 'user', 'content': [{'type': 'text', 'text': 'ordinary'},
+                                         {'type': 'text', 'text': 'anchor', 'cache_control': timed}]},
+            {'role': 'assistant', 'tool_calls': [{'type': 'function', 'id': 'c',
+                                                  'function': {'name': 'lookup', 'arguments': '{}'}}]},
+            {'role': 'tool', 'tool_call_id': 'c', 'content': 'result', 'cache_control': marker}],
+            'tools': [{'type': 'function', 'function': {'name': 'lookup', 'parameters': schema},
+                       'cache_control': marker}]}
+        upstream = FakeUpstream(FakeResponse(b'{"type":"message","content":[]}'))
+        self.post('/v1/chat/completions', json.dumps(request).encode(), upstream)
+        wire = json.loads(upstream.captured[2])
+        self.assertEqual(wire['system'][0]['cache_control'], marker)
+        self.assertEqual(wire['messages'][0]['content'], request['messages'][1]['content'])
+        self.assertEqual(wire['messages'][-1]['content'], [
+            {'type': 'tool_result', 'tool_use_id': 'c', 'content': [{'type': 'text', 'text': 'result'}],
+             'cache_control': marker}])
+        self.assertEqual(wire['tools'][0]['cache_control'], marker)
+        self.assertEqual(wire['tools'][0]['input_schema'], schema)
+
     def test_native_usage_is_recorded_and_reported_without_config_access(self):
         result=b'{"type":"message","content":[],"usage":{"input_tokens":2,"output_tokens":3,"cache_read_input_tokens":5,"cache_creation_input_tokens":7}}'
         self.post('/v1/messages', b'{"model":"claude-opus-5","messages":[],"max_tokens":16}', FakeUpstream(FakeResponse(result)))
@@ -283,6 +324,71 @@ class NativeApiTests(unittest.TestCase):
         self.assertTrue({'copilot-auto', 'copilot-opus', 'claude-opus-5-5',
                          'copilot-sonnet[1m]', 'copilot-haiku[1m]', 'claude-sonnet-5-5[1m]',
                          'claude-haiku-4-5[1m]'}.issubset(ids))
+
+    def test_litellm_discovery_matches_public_ids_windows_and_live_efforts(self):
+        levels = ['low', 'medium', 'high', 'xhigh', 'max']
+        models = [{'model_id': 'claude-opus-5', 'supported_reasoning_efforts': '["high"]'},
+                  {'model_id': 'claude-opus-5.5', 'supported_reasoning_efforts': json.dumps(levels)},
+                  {'model_id': 'claude-haiku-4.5', 'supported_reasoning_efforts': '[]'}]
+        def read(path):
+            with urlopen(self.url + path, timeout=5) as response:
+                return json.load(response)['data']
+
+        with patch('server.load_config', return_value=('https://example.invalid', {}, models)), \
+             patch('model_selection.CONTEXT_1M_DENYLIST', frozenset({'claude-haiku-4-5'})):
+            public_ids = [row['id'] for row in read('/v1/models')]
+            info = {row['model_name']: row['model_info'] for row in read('/v1/model/info')}
+            groups = {row['model_group']: row['supported_reasoning_efforts'] for row in read('/model_group/info')}
+            models.append({'model_id': 'claude-opus-6'})
+            updated = {row['model_name']: row['model_info'] for row in read('/v1/model/info')}
+        self.assertEqual(list(info), public_ids)
+        self.assertEqual(list(groups), public_ids)
+        for model in ('claude-opus-5[1m]', 'claude-opus-5-5[1m]', 'copilot-auto[1m]', 'copilot-auto', 'copilot-opus[1m]'):
+            window = 200_000 if model == 'copilot-auto' else 1_000_000
+            self.assertEqual(info[model]['context_length'], window)
+            self.assertEqual(info[model]['max_output_tokens'], 32_000)
+            self.assertEqual(info[model]['max_input_tokens'], window - 32_000)
+        for model in ('claude-opus-5-5[1m]', 'copilot-auto[1m]', 'copilot-auto', 'copilot-opus[1m]'):
+            self.assertTrue(info[model]['supports_reasoning'])
+            self.assertTrue(info[model]['supports_prompt_caching'])
+            self.assertEqual(info[model]['reasoning_effort_levels'], levels)
+            self.assertEqual(groups[model], levels)
+        self.assertEqual(groups['claude-opus-5[1m]'], ['high'])
+        self.assertEqual(info['copilot-haiku']['context_length'], 200_000)
+        self.assertFalse(info['copilot-haiku']['supports_reasoning'])
+        self.assertFalse(info['copilot-haiku'].get('supports_prompt_caching', False))
+        self.assertEqual(groups['copilot-haiku'], [])
+        for other in (info['copilot-haiku'], updated['copilot-auto'], updated['copilot-opus[1m]']):
+            self.assertNotIn('max_output_tokens', other)
+            self.assertEqual(other['max_input_tokens'], other['context_length'] - 16_000)
+
+    def test_litellm_discovery_reports_invalid_catalog(self):
+        models = [{'model_id': 'claude-opus-5', 'supported_reasoning_efforts': '"not an array"'}]
+        with patch('server.load_config', return_value=('https://example.invalid', {}, models)):
+            with self.assertRaises(HTTPError) as failure:
+                urlopen(self.url + '/v1/model/info', timeout=5)
+            with failure.exception as response:
+                self.assertEqual(response.code, 503)
+                self.assertEqual(json.load(response)['error']['code'], 'invalid_model_catalog')
+
+    def test_litellm_vision_follows_resolved_models_and_gateway_disables(self):
+        models = [{'model_id': 'claude-opus-5.5'}, {'model_id': 'claude-sonnet-5-5'},
+                  {'model_id': 'text-only'}, {'model_id': 'explicit-vision', 'supports_vision': True}]
+        def discovery():
+            with urlopen(self.url + '/v1/model/info', timeout=5) as response:
+                return {r['model_name']: r['model_info'] for r in json.load(response)['data']}
+        with patch('server.load_config', return_value=('https://example.invalid', {}, models)):
+            info = discovery()
+            for name in ('claude-opus-5-5[1m]', 'claude-sonnet-5-5[1m]', 'copilot-sonnet[1m]',
+                         'copilot-opus[1m]', 'copilot-auto', 'copilot-auto[1m]', 'explicit-vision[1m]'):
+                self.assertIs(info[name]['supports_vision'], True, name)
+            self.assertNotIn('supports_vision', info['text-only[1m]'])
+            models[0]['supports_vision'] = False
+            models.append({'model_id': 'claude-sonnet-6'})
+            info = discovery()
+            self.assertIs(info['claude-opus-5-5[1m]']['supports_vision'], False)
+            self.assertIs(info['copilot-auto']['supports_vision'], False)
+            self.assertNotIn('supports_vision', info['copilot-sonnet[1m]'])
 
 
 if __name__ == '__main__':

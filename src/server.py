@@ -1,32 +1,39 @@
 """Loopback-only gateway to the Copilot Code model gateway (standalone sign-in or Copilot desktop)."""
 import argparse
+import base64
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 import re
+import select
 import socket
 import sys
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 from datetime import datetime, timezone
+from time import perf_counter
 from urllib.parse import urlsplit, parse_qs
 
-from adapter import InvalidRequest, StreamAdapter, completion, iter_sse, to_anthropic
+from adapter import (InvalidRequest, StreamAdapter, StreamContinuation, completion, iter_sse_batches,
+                     remember_reply, restore_history, to_anthropic)
+from continuation_cache import ThinkingCache
 from app_config import load_config, set_upstream_proxy, upstream_connection
 from usage_store import UsageStore, UsageObserver, sanitize_error_text
-from model_selection import ALIASES, resolve_model, replace_model, default_auto_model, default_client_model_id, use_1m_context
-from diagnostics import (EventLog, exception_fields, load_options, public_options, resources, PACKAGE_VERSION,
-                         request_metadata, upstream_error_metadata)
+from model_selection import resolve_model, replace_model, default_auto_model, public_model_rows, litellm_catalog
+from diagnostics import (DEFAULT_OPTIONS, EventLog, exception_fields, load_options, public_options, resources,
+                         PACKAGE_VERSION, rate_limit_response, rate_limit_wait_seconds, request_metadata,
+                         upstream_error_metadata)
 from parent_lifetime import watch_parent
 from authorization import AuthorizationMonitor, credential_timing, rejection_category, account_selection
 from native_compat import (adapt_context_management, adapt_thinking_display, adapt_cache_ttl, adapt_tool_search_beta,
                            adapt_fallback_credit_beta, adapt_prompt_too_large)
 from desktop_models import desktop_catalog, desktop_message_path
-from token_refresh import TokenRefresher
-from paths import ROOT, SRC
+from token_refresh import TokenRefresher, claims
+from paths import ROOT, SRC, private_install_dir
 
 # One million tokens can exceed 4 MiB, particularly in JSON-escaped text.
 MAX_BODY = 32 * 1024 * 1024
@@ -43,7 +50,15 @@ class ProxyHTTPServer(ThreadingHTTPServer):
         self.started, self.next_sample = time.monotonic(), 0
         self.upstream_timeout = options['upstream_timeout']
         self.client_timeout = options['client_timeout']
+        cache_ttl = options.get('thinking_cache_ttl_seconds', DEFAULT_OPTIONS['thinking_cache_ttl_seconds'])
+        cache_path = private_install_dir('continuations') / 'cache.sqlite3' if cache_ttl == -1 else None
+        self.thinking_cache = ThinkingCache(ttl=cache_ttl, path=cache_path) if cache_ttl else None
         super().__init__(address, handler)
+
+    def server_close(self):
+        super().server_close()
+        if self.thinking_cache is not None:
+            self.thinking_cache.close()
 
     def count(self, name, amount=1):
         with self.stats_lock:
@@ -100,6 +115,10 @@ def error_body(message, code='invalid_request', kind='invalid_request_error'):
     return {'error': {'message': message, 'type': kind, 'param': None, 'code': code}}
 
 
+def sse_frame(payload):
+    return ('data: ' + json.dumps(payload, ensure_ascii=False) + '\n\n').encode('utf-8')
+
+
 def token_expired(headers):
     return credential_timing(headers)['credential_timing'] == 'expired'
 
@@ -122,6 +141,101 @@ def conversation_id(request):
         except (ValueError, TypeError, AttributeError):
             pass
     return str(uuid.uuid4())
+
+
+_LOCAL_TOOL_ID = re.compile(r'([A-Za-z0-9_-]{1,35})__cdp1_([A-Za-z0-9_-]{22})')
+
+
+def _session_uuid(value):
+    if not isinstance(value, str) or len(value) != 36:
+        return None
+    try:
+        parsed = uuid.UUID(value)
+    except ValueError:
+        return None
+    return parsed.hex if parsed.version in (4, 7) and str(parsed) == value.lower() else None
+
+
+def session_route(path):
+    if path.startswith('/sessions/'):
+        url = urlsplit(path)
+        match = re.fullmatch(r'/sessions/([^/]+)(/v1/(?:chat/completions|models|model/info)|/model_group/info)', url.path)
+        if match and _session_uuid(match[1]):
+            return url._replace(path=match[2]).geturl(), match[1]
+    return path, None
+
+
+def continuation_session(request, incoming, url_session=None):
+    metadata = request.get('metadata') if isinstance(request, dict) else None
+    explicit = incoming.get_all('X-Proxy-Session-Id', [])
+    bridge_headers = incoming.get_all('X-LiteLLM-Session-Id', [])
+    if len(explicit) > 1 or len(bridge_headers) > 1:
+        return None, None
+    automatic = explicit == ['auto']
+    if automatic:
+        explicit = []
+    if url_session is not None:
+        explicit.append(url_session)
+    if isinstance(metadata, dict) and 'session_id' in metadata:
+        explicit.append(metadata['session_id'])
+    bridge = bridge_headers[0] if bridge_headers else ''
+    automatic = automatic or re.fullmatch(r'vscode-chat-[0-9a-f]{12}', bridge) is not None
+    if bridge and not bridge.startswith(('vscode-chat-', 'vscode-window-', 'vscode-folder-')):
+        explicit.append(bridge)
+
+    markers = set()
+    tagged_assistant = False
+    messages = request.get('messages') if isinstance(request, dict) else None
+    if automatic and isinstance(messages, list):
+        for message in messages:
+            if not isinstance(message, dict):
+                continue
+            if message.get('role') == 'assistant' and isinstance(message.get('tool_calls'), list):
+                fields = ((call, 'id') for call in message['tool_calls'] if isinstance(call, dict))
+            elif message.get('role') == 'tool':
+                fields = ((message, 'tool_call_id'),)
+            else:
+                continue
+            for item, field in fields:
+                value = item.get(field)
+                match = _LOCAL_TOOL_ID.fullmatch(value) if isinstance(value, str) else None
+                if match:
+                    item[field] = match[1]
+                    markers.add(match[2])
+                    tagged_assistant |= field == 'id'
+    if len(markers) > 1 or (markers and not tagged_assistant):
+        return None, None
+    if explicit:
+        identifiers = {_session_uuid(value) for value in explicit}
+        if len(identifiers) == 1 and None not in identifiers:
+            return 'client:' + identifiers.pop(), None
+        return None, None
+    if not automatic:
+        return None, None
+    if markers:
+        tag = markers.pop()
+        return 'bridge:' + tag, tag
+    return None, base64.urlsafe_b64encode(uuid.uuid4().bytes).rstrip(b'=').decode('ascii')
+
+
+def tag_tool_calls(calls, tag):
+    if tag:
+        for call in calls:
+            value = call.get('id')
+            if isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9_-]{1,35}', value):
+                call['id'] = value + '__cdp1_' + tag
+
+
+def continuation_scope(session, base, headers, refresher):
+    if not session:
+        return None
+    account = claims(headers.get('Authorization', '').removeprefix('Bearer '))
+    tenant, owner = account.get('tid'), account.get('oid')
+    if not account and getattr(refresher, 'standalone', False):
+        tenant, owner = refresher.settings.get('tenant_id'), refresher.settings.get('object_id')
+    if all(isinstance(part, str) and 0 < len(part) <= 128 for part in (tenant, owner)):
+        return (base, tenant.casefold(), owner.casefold(), session)
+    return None
 
 
 def redact_secret(text, headers=None, limit=500):
@@ -282,6 +396,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self.guard():
             return
+        self.path, _ = session_route(self.path)
         path = urlsplit(self.path).path
         if path == '/livez':
             # Watchdog liveness is independent of account, upstream and usage database health.
@@ -337,7 +452,7 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 self.send_json(503, error_body('Local usage statistics are unavailable.', 'usage_unavailable'))
             return
-        if path not in ('/health', '/v1/models', '/desktop/v1/models'):
+        if path not in ('/health', '/v1/models', '/desktop/v1/models', '/v1/model/info', '/model_group/info'):
             self.send_json(404, error_body('Use /v1/models or /v1/chat/completions.', 'not_found'))
             return
         config = self.get_config()
@@ -347,6 +462,15 @@ class Handler(BaseHTTPRequestHandler):
         if path == '/desktop/v1/models':
             self.send_json(200, desktop_catalog(models))
             return
+        if path in ('/v1/model/info', '/model_group/info'):
+            try:
+                result = litellm_catalog(models, groups=path == '/model_group/info')
+            except ValueError:
+                self.send_json(503, error_body('Model catalog contains invalid reasoning metadata.',
+                                               'invalid_model_catalog', 'api_error'))
+                return
+            self.send_json(200, result)
+            return
         if path == '/health':
             expired = token_expired(headers)
             self.send_json(503 if expired else 200, {'status': 'authorization_expired' if expired else 'ready',
@@ -355,29 +479,12 @@ class Handler(BaseHTTPRequestHandler):
                 'default_reasoning_effort': self.server.default_effort, 'scope': 'loopback',
                 'upstream_access_verified': False, **credential_timing(headers)})
         else:
-            aliases = []
-            for alias in ALIASES:
-                try:
-                    resolved = resolve_model(alias, models)
-                    large = use_1m_context(resolved)
-                    row = {'id': alias + ('[1m]' if large else ''), 'object': 'model', 'type': 'model',
-                           'display_name': alias.replace('copilot-', 'Copilot ').title() +
-                                           (' (1M CLI window)' if large else ' (standard CLI window)'),
-                           'resolved_model': resolved, 'created': 0, 'owned_by': 'microsoft-copilot'}
-                    aliases.append(row)
-                    if alias == 'copilot-auto' and large:
-                        aliases.append({**row, 'id': alias, 'display_name': 'Copilot Auto (200K CLI window)'})
-                except ValueError:
-                    pass
-            self.send_json(200, {'object': 'list', 'has_more': False, 'data': [
-                {'id': default_client_model_id(m['model_id']), 'object': 'model', 'type': 'model',
-                 'display_name': m['model_id'].replace('claude-', 'Claude ').replace('opus-', 'Opus ').replace('sonnet-', 'Sonnet ').replace('haiku-', 'Haiku '),
-                 'description': 'Copilot desktop · fixed version' + (' · 1M CLI window' if use_1m_context(m['model_id']) else ''), 'upstream_model': m['model_id'],
-                 'created': 0, 'owned_by': 'microsoft-copilot'} for m in models] + aliases})
+            self.send_json(200, {'object': 'list', 'has_more': False, 'data': public_model_rows(models)})
 
     def do_POST(self):
         # All forwarding, compatibility, accounting and isolation below stays
         # shared with the native API. The Desktop prefix never reaches Loki.
+        self.path, self.url_session = session_route(self.path)
         self.path = desktop_message_path(self.path)
         self.request_id = uuid.uuid4().hex
         self.request_stage, self.failure_code = 'validation', None
@@ -389,7 +496,8 @@ class Handler(BaseHTTPRequestHandler):
         self.error_code, self.error_type, self.error_message = '', '', ''
         self.retry_after, self.upstream_request_id = '', ''
         self.authorization_timing = {}
-        started = time.monotonic()
+        self.request_metrics = {}
+        self.request_started = perf_counter()
         timestamp = datetime.now(timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
         try:
             self.handle_model_request()
@@ -397,8 +505,11 @@ class Handler(BaseHTTPRequestHandler):
             path = urlsplit(self.path).path
             store = getattr(self.server, 'usage_store', None)
             status = self.response_status
+            # A token count is one JSON object with no message completion event. Its read and
+            # write failures already set usage_outcome or a non-200 status.
+            complete = self.usage_observer.complete or path == '/v1/messages/count_tokens'
             outcome = self.usage_outcome or ('success' if status == 200 else 'error')
-            if not self.usage_outcome and status == 200 and (self.usage_observer.failed or not self.usage_observer.complete):
+            if not self.usage_outcome and status == 200 and (self.usage_observer.failed or not complete):
                 outcome = 'incomplete'
             should_record = path in ('/v1/chat/completions', '/v1/messages') or (
                 path == '/v1/messages/count_tokens' and outcome != 'success')
@@ -428,7 +539,7 @@ class Handler(BaseHTTPRequestHandler):
                     store.record({'id': self.request_id, 'timestamp': timestamp, 'model': self.usage_model,
                                   'protocol': protocol,
                                   'streaming': int(self.usage_streaming), 'status': status, 'outcome': outcome,
-                                  'duration_ms': round((time.monotonic() - started) * 1000),
+                                  'duration_ms': round(self.elapsed_ms()),
                                   'usage_known': int(self.usage_observer.known), **self.usage_observer.tokens,
                                   'error_code': self.error_code, 'error_type': self.error_type,
                                   'error_message': self.error_message, 'retry_after': self.retry_after,
@@ -440,10 +551,49 @@ class Handler(BaseHTTPRequestHandler):
             self.diagnostic('request_finished', protocol='anthropic' if path.startswith('/v1/messages') else 'openai',
                             model=self.usage_model, streaming=self.usage_streaming, status=self.response_status,
                             upstream_status=self.upstream_status, body_bytes=self.body_bytes,
-                            duration_ms=round((time.monotonic()-started)*1000),
+                            duration_ms=self.elapsed_ms(),
                             outcome=self.usage_outcome or ('success' if self.response_status == 200 and
-                                self.usage_observer.complete and not self.usage_observer.failed else 'error'),
-                            reason=self.failure_code or 'none', **self.authorization_timing)
+                                complete and not self.usage_observer.failed else 'error'),
+                            reason=self.failure_code or 'none', **self.authorization_timing, **self.request_metrics)
+
+    def elapsed_ms(self):
+        return round((perf_counter() - self.request_started) * 1000, 3)
+
+    @contextmanager
+    def upstream_phase(self, stage):
+        self.request_stage = stage
+        start = perf_counter()
+        try:
+            yield
+        finally:
+            key = stage + '_ms'
+            self.request_metrics[key] = round(self.request_metrics.get(key, 0) + (perf_counter() - start) * 1000, 3)
+
+    def wait_for_retry(self, seconds):
+        remaining = float(seconds)
+        while remaining > 0:
+            if getattr(self.server, '_BaseServer__shutdown_request', False):
+                raise RuntimeError('Proxy shutting down during rate-limit wait.')
+            step = min(remaining, 0.25)
+            before = perf_counter()
+            try:
+                readable, _, _ = select.select([self.connection], [], [], step)
+            except (ValueError, TypeError, OSError):
+                time.sleep(step)
+                readable = ()
+            if readable:
+                try:
+                    if not self.connection.recv(1, socket.MSG_PEEK):
+                        raise ConnectionResetError('Client closed connection during rate-limit wait.')
+                except BlockingIOError:
+                    pass
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    raise
+                except OSError as exc:
+                    raise ConnectionResetError('Client socket unavailable during rate-limit wait.') from exc
+                time.sleep(min(step, 0.05))
+            elapsed = perf_counter() - before
+            remaining -= elapsed if elapsed > 0 else step
 
     def handle_model_request(self):
         connection = None
@@ -500,7 +650,7 @@ class Handler(BaseHTTPRequestHandler):
             if isinstance(request, dict) and isinstance(request.get('model'), str):
                 try:
                     resolved_model = resolve_model(request['model'], models)
-                    if resolved_model != request['model']:
+                    if native and resolved_model != request['model']:
                         raw = replace_model(raw, resolved_model)
                 except ValueError as exc:
                     raise InvalidRequest(str(exc)) from None
@@ -537,8 +687,19 @@ class Handler(BaseHTTPRequestHandler):
                 cache_ttl_adapted = False
                 tool_search_adapted = False
                 fallback_credit_adapted = False
+                cache = getattr(self.server, 'thinking_cache', None)
+                session, tag = continuation_session(request, self.headers, self.url_session)
+                self.reply_tool_tag = tag if cache is not None else None
+                scope = continuation_scope(session or ('bridge:' + tag if tag else None), base, headers,
+                                           getattr(self.server, 'token_refresher', None))
                 payload = to_anthropic(request, models, self.server.default_effort)
-                wire_body = json.dumps(payload).encode('utf-8')
+                self.continuation_prefix = None
+                if cache is not None:
+                    self.request_metrics['thinking_cache_scoped'] = scope is not None
+                    if scope:
+                        self.continuation_prefix = restore_history(cache, scope, payload, self.request_metrics)
+                # Escape isolated UTF-16 surrogates but send ordinary Unicode directly.
+                wire_body = json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode('utf-8', 'backslashreplace')
             self.usage_model = payload['model']
             self.usage_streaming = payload.get('stream', False)
             include_usage = bool((request.get('stream_options') or {}).get('include_usage')) if not native else False
@@ -557,31 +718,74 @@ class Handler(BaseHTTPRequestHandler):
             upstream_path = endpoint.path + (route.path if native else '/v1/messages')
             if native and route.query:
                 upstream_path += '?' + route.query
-            # Retry only an explicit HTTP 401 before any response has reached the
-            # client. Preserve exact request bytes, beta headers and call IDs.
-            # Never replay a partial stream, disconnect, timeout, 403 or 429.
-            for attempt in range(2):
-                connection = upstream_connection(endpoint.hostname, timeout=30)
-                self.request_stage = 'upstream_send'
-                connection.request('POST', upstream_path, wire_body, headers)
-                self.request_stage = 'upstream_headers'
-                connection.sock.settimeout(self.server.upstream_timeout)
-                response = connection.getresponse()
+            self.request_metrics['upstream_body_bytes'] = len(wire_body)
+            # Retry an explicit HTTP 401 once before any response has reached the
+            # client, and honor bounded Retry-After cooldowns on OpenAI 429s where
+            # VS Code / LiteLLM cannot back off. Never replay a partial stream,
+            # disconnect, timeout, 403 or native Messages 429.
+            max_429_wait = 0 if native else getattr(self.server, 'options', {}).get(
+                'openai_rate_limit_retry_seconds', DEFAULT_OPTIONS['openai_rate_limit_retry_seconds'])
+            refreshed_401 = False
+            retries_429 = 0
+            waited_429 = 0.0
+            attempt = 0
+            while True:
+                attempt += 1
+                self.request_metrics['upstream_attempts'] = attempt
+                with self.upstream_phase('upstream_connect'):
+                    connection = upstream_connection(endpoint.hostname, timeout=30)
+                    connection.connect()
+                with self.upstream_phase('upstream_send'):
+                    connection.request('POST', upstream_path, wire_body, headers)
+                with self.upstream_phase('upstream_header_wait'):
+                    connection.sock.settimeout(self.server.upstream_timeout)
+                    response = connection.getresponse()
+                self.request_metrics['upstream_headers_ms'] = self.elapsed_ms()
                 refresher = getattr(self.server, 'token_refresher', None)
-                if response.status != 401 or attempt or not refresher:
-                    break
-                self.diagnostic('upstream_401_refresh', upstream_status=401)
-                renewed = refresher.after_401(headers.get('Authorization', '').removeprefix('Bearer '))
-                if not renewed:
-                    break
-                response.close()
-                connection.close()
-                headers['Authorization'] = 'Bearer ' + renewed
-                self.authorization_timing = credential_timing(headers)
-                self.diagnostic('upstream_401_retry', upstream_status=401)
+                if response.status == 401 and not refreshed_401 and refresher:
+                    refreshed_401 = True
+                    self.diagnostic('upstream_401_refresh', upstream_status=401)
+                    renewed = refresher.after_401(headers.get('Authorization', '').removeprefix('Bearer '))
+                    if not renewed:
+                        break
+                    response.close()
+                    connection.close()
+                    connection = None
+                    headers['Authorization'] = 'Bearer ' + renewed
+                    self.authorization_timing = credential_timing(headers)
+                    self.diagnostic('upstream_401_retry', upstream_status=401)
+                    continue
+                if response.status == 429 and max_429_wait > 0 and retries_429 < 3:
+                    _, limit_fields = rate_limit_response(response.getheader)
+                    wait = rate_limit_wait_seconds(response.getheader, limit_fields)
+                    if wait is not None and 0 < wait <= max_429_wait and waited_429 + wait <= max(max_429_wait, 210):
+                        raw_429 = response.read(64 * 1024)
+                        response.close()
+                        connection.close()
+                        connection = None
+                        retries_429 += 1
+                        waited_429 += wait
+                        self.request_metrics['upstream_429_retries'] = retries_429
+                        self.diagnostic('upstream_429_retry', upstream_status=429,
+                                        retry_seconds=round(wait, 3), **upstream_error_metadata(raw_429), **limit_fields)
+                        self.request_stage = 'client_retry_wait'
+                        wait_started = perf_counter()
+                        try:
+                            self.wait_for_retry(wait)
+                        finally:
+                            self.request_metrics['upstream_retry_wait_ms'] = round(
+                                self.request_metrics.get('upstream_retry_wait_ms', 0) + (perf_counter() - wait_started) * 1000, 3)
+                        if token_expired(headers):
+                            _, fresh_headers, _ = refresher.get_config(refresh=True) if refresher else load_config()
+                            if fresh_headers.get('Authorization'):
+                                headers['Authorization'] = fresh_headers['Authorization']
+                                self.authorization_timing = credential_timing(headers)
+                        continue
+                break
             del raw, wire_body, request, payload
             self.upstream_status = response.status
-            self.diagnostic('upstream_response', upstream_status=response.status, model=self.usage_model, **features)
+            self.diagnostic('upstream_response', upstream_status=response.status, model=self.usage_model,
+                            **features, **self.request_metrics)
             self.request_stage = 'upstream_read'
             if response.status != 200:
                 self.failure_code = 'upstream_http_error'
@@ -598,8 +802,10 @@ class Handler(BaseHTTPRequestHandler):
                 # Exact PROD prompt-scan 413 -> 400 "prompt is too long" so Claude Code compacts; see native_compat.
                 too_large = adapt_prompt_too_large(response.status, raw, upstream_host=endpoint.hostname,
                     enabled=native and getattr(self.server, 'options', {}).get('loki_prompt_too_large_compat', True))
+                retry_headers, limit_fields = rate_limit_response(response.getheader) if response.status == 429 else ({}, {})
                 self.diagnostic('upstream_http_error', upstream_status=response.status,
-                                prompt_too_large_compat_applied=too_large is not None, **upstream_error_metadata(raw))
+                                prompt_too_large_compat_applied=too_large is not None, **upstream_error_metadata(raw),
+                                **limit_fields)
                 if too_large:
                     self.record_error_detail(code='prompt_too_large')
                     self.send_json(*too_large)
@@ -612,7 +818,7 @@ class Handler(BaseHTTPRequestHandler):
                 error = upstream_error(response.status, raw, headers, response.getheader('WWW-Authenticate', ''))
                 if native:
                     error = {'type': 'error', 'error': error['error']}
-                self.send_json(response.status, error)
+                self.send_json(response.status, error, retry_headers)
                 return
             if native:
                 self.forward_native(response, self.usage_streaming)
@@ -625,34 +831,13 @@ class Handler(BaseHTTPRequestHandler):
                 if result.get('type') != 'message':
                     raise RuntimeError('Unexpected upstream response.')
                 self.usage_observer.event(result)
-                self.send_json(200, completion(result, self.usage_model))
+                reply = completion(result, self.usage_model)
+                if self.continuation_prefix is not None:
+                    remember_reply(cache, self.continuation_prefix, reply['choices'][0]['message'], self.request_metrics)
+                tag_tool_calls(reply['choices'][0]['message'].get('tool_calls', ()), self.reply_tool_tag)
+                self.send_json(200, reply)
                 return
-            if 'text/event-stream' not in response.getheader('Content-Type', ''):
-                raise RuntimeError('Expected an upstream event stream.')
-            self.send_response(200)
-            self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
-            self.send_header('Cache-Control', 'no-cache, no-store')
-            self.send_header('Connection', 'close')
-            self.send_header('X-Accel-Buffering', 'no')
-            self.send_header('X-Proxy-Request-Id', self.request_id)
-            self.end_headers()
-            self.stream_started, self.close_connection = True, True
-            adapter = StreamAdapter(self.usage_model, include_usage)
-            self.request_stage = 'upstream_read'
-            for event in iter_sse(response):
-                self.usage_observer.event(event)
-                if event.get('type') == 'error':
-                    self.failure_code = 'upstream_stream_error'
-                    self.send_event(upstream_error(502, json.dumps(event), headers))
-                    return
-                for chunk in adapter.feed(event):
-                    self.send_event(chunk)
-                if adapter.finished:
-                    self.request_stage = 'client_write'
-                    self.wfile.write(b'data: [DONE]\n\n')
-                    self.wfile.flush()
-                    return
-            raise RuntimeError('Upstream stream ended before message_stop.')
+            self.forward_openai_stream(response, headers, include_usage)
         except InvalidRequest as exc:
             self.failure_code = 'invalid_request'
             self.send_json(400, error_body(str(exc)))
@@ -681,9 +866,91 @@ class Handler(BaseHTTPRequestHandler):
 
     def send_event(self, payload):
         self.request_stage = 'client_write'
-        self.wfile.write(('data: ' + json.dumps(payload, ensure_ascii=False) + '\n\n').encode('utf-8'))
+        self.wfile.write(sse_frame(payload))
         self.wfile.flush()
         self.request_stage = 'upstream_read'
+
+    def forward_openai_stream(self, response, headers, include_usage):
+        if 'text/event-stream' not in response.getheader('Content-Type', ''):
+            raise RuntimeError('Expected an upstream event stream.')
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
+        self.send_header('Cache-Control', 'no-cache, no-store')
+        self.send_header('Connection', 'close')
+        self.send_header('X-Accel-Buffering', 'no')
+        self.send_header('X-Proxy-Request-Id', self.request_id)
+        self.end_headers()
+        self.stream_started, self.close_connection = True, True
+        self.request_stage = 'upstream_read'
+        adapter = StreamAdapter(self.usage_model, include_usage)
+        capture = StreamContinuation() if self.continuation_prefix is not None else None
+        metrics = self.request_metrics
+        metrics.update(stream_event_count=0, stream_write_count=0, stream_ping_count=0,
+                       stream_signed_blocks_out=0, stream_redacted_blocks_out=0)
+        pending = []
+        write_seconds = 0.
+
+        def flush():
+            nonlocal write_seconds
+            if not pending:
+                return
+            body = b''.join(pending)
+            pending.clear()
+            self.request_stage = 'client_write'
+            before = perf_counter()
+            try:
+                self.wfile.write(body)
+                self.wfile.flush()
+            finally:
+                write_seconds += perf_counter() - before
+            metrics['stream_write_count'] += 1
+            self.request_stage = 'upstream_read'
+
+        try:
+            for batch in iter_sse_batches(response):
+                received_ms = self.elapsed_ms()
+                for event in batch:
+                    metrics.setdefault('upstream_first_event_ms', received_ms)
+                    metrics['stream_event_count'] += 1
+                    self.usage_observer.event(event)
+                    if capture is not None:
+                        capture.observe(event)
+                    if event.get('type') == 'error':
+                        self.failure_code = 'upstream_stream_error'
+                        pending.append(sse_frame(upstream_error(502, json.dumps(event), headers)))
+                        return
+                    if event.get('type') == 'ping':
+                        metrics['stream_ping_count'] += 1
+                    for chunk in adapter.feed(event):
+                        delta = chunk['choices'][0]['delta'] if chunk['choices'] else {}
+                        tag_tool_calls(delta.get('tool_calls', ()), self.reply_tool_tag)
+                        pending.append(sse_frame(chunk))
+                        for block in delta.get('thinking_blocks', ()):
+                            if block['type'] == 'redacted_thinking':
+                                metrics['stream_redacted_blocks_out'] += 1
+                            elif block.get('signature'):
+                                metrics['stream_signed_blocks_out'] += 1
+                        kind = ('text' if delta.get('content') else 'tool' if delta.get('tool_calls')
+                                else 'reasoning' if delta.get('reasoning_content') else None)
+                        if kind and f'upstream_first_{kind}_ms' not in metrics:
+                            metrics[f'upstream_first_{kind}_ms'] = received_ms
+                            flush()
+                            metrics[f'client_first_{kind}_ms'] = self.elapsed_ms()
+                        elif len(pending) >= 16:
+                            flush()
+                    if adapter.finished:
+                        if capture is not None:
+                            remember_reply(self.server.thinking_cache, self.continuation_prefix,
+                                           capture.message(self.usage_model), metrics)
+                        pending.append(b'data: [DONE]\n\n')
+                        return
+                flush()  # Never wait for more upstream bytes with a client event pending.
+            raise RuntimeError('Upstream stream ended before message_stop.')
+        finally:
+            try:
+                flush()  # Includes the terminal frame, or valid deltas before a malformed frame.
+            finally:
+                metrics['stream_write_ms'] = round(write_seconds * 1000, 3)
 
     def forward_native(self, response, streaming):
         if not streaming:

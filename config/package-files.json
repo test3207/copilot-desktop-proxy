@@ -68,6 +68,7 @@
   "src/claude_desktop.py",
   "src/collect_diagnostics.py",
   "src/configure_claude.py",
+  "src/continuation_cache.py",
   "src/desktop_models.py",
   "src/diagnostics.py",
   "src/model_selection.py",

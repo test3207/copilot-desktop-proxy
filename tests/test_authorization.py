@@ -65,7 +65,8 @@ class AuthorizationTests(unittest.TestCase):
 
     def test_account_selection_reports_mismatch_without_paths_or_identifiers(self):
         with TemporaryDirectory() as directory:
-            root = Path(directory)
+            # locate_db() returns resolved paths; TEMP may be an 8.3 short path.
+            root = Path(directory).resolve()
             selected = root/'PRIVATE_ACCOUNT'/'data.db'
             selected.parent.mkdir()
             selected.touch()

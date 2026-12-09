@@ -9,11 +9,23 @@ python -B -X utf8 -m unittest discover -s tests -t . -q
 ```
 
 `tests\__init__.py` puts `src\` on `sys.path`, as `runtime\python\python*._pth` does for the embedded
-runtime. Offline tests use synthetic configuration, temporary directories, mocks and loopback servers.
+runtime. Run the tests with a full Python, not `runtime\python`: its `._pth` never adds a script's own
+folder, so the tests' copied workers and supervisors import this installation's `src\` instead of their
+copies and act on the live installation. Offline tests use synthetic configuration, temporary
+directories, mocks and loopback servers.
 They cover forwarding, SSE, usage, models, exact compatibility transforms, policy ownership, recovery,
 standalone sign-in, layout migration and redaction. Actual upstream checks are separate:
 `tests\smoke_test.py`, `tests\smoke_claude.py`, `src\check_authorization.py`,
 `tests\verify_windows_recovery.py`.
+
+## Maintaining this fork
+
+`main` is the original project's `main` plus one fork commit. The
+[Sync upstream workflow](../.github/workflows/sync-upstream.yml) fast-forwards `upstream-main` to the
+original project's `main` each Monday at 03:17 UTC, or on manual dispatch. It never pushes to `main`,
+force-pushes, or deploys to a Dev Box. Use the compare link in the workflow summary to review upstream
+changes. To take them, rebase `main` onto `upstream-main`, keep the fork changes squashed into one
+commit, run the offline tests, then `git push --force-with-lease origin main`.
 
 ## Layout
 

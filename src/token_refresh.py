@@ -6,7 +6,6 @@ from the gateway's /models endpoint. Older profiles (``"database"``) keep
 reading those values from the local Copilot Code database.
 """
 import base64
-import hashlib
 import json
 import math
 import os
@@ -17,7 +16,7 @@ import time
 
 from app_config import approved_headers, fetch_models, load_config, locate_db, validate_upstream
 from authorization import credential_timing
-from paths import ROOT, SRC
+from paths import ROOT, SRC, private_install_dir
 
 CLIENT_ID = '0ec893e0-5785-4de6-99da-4ed124e5296c'
 RESOURCE = '42c8f7bd-c7a8-4ba9-bc1c-91edfb716247'
@@ -26,8 +25,7 @@ SCOPE = 'api://' + RESOURCE + '/.default'
 
 def profile_dir(root=ROOT):
     # USERPROFILE avoids packaged-app LOCALAPPDATA redirection across launchers.
-    identity = hashlib.sha256(str(root.resolve()).casefold().encode()).hexdigest()[:24]
-    return Path.home() / '.copilot-desktop-proxy' / 'auth' / identity
+    return private_install_dir('auth', root)
 
 
 def claims(token):
